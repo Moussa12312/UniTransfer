@@ -7,12 +7,12 @@ import { useQuery } from '@tanstack/react-query';
 import {
   ArrowLeft,
   Bell,
-  Globe,
   Home,
   LogOut,
   ShieldCheck,
   User as UserIcon,
 } from 'lucide-react';
+import { UniTransferLogo } from './UniTransferLogo';
 import { useAuth } from './providers';
 import { apiFetch } from '@/lib/api';
 
@@ -87,9 +87,7 @@ export function AppShell({
               href={homeHref}
               className="flex items-center gap-2.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 rounded-lg"
             >
-              <span className="h-10 w-10 rounded-full bg-gradient-to-br from-blue-400 to-blue-600 flex items-center justify-center shadow-inner shrink-0">
-                <Globe className="h-6 w-6 text-white" aria-hidden="true" />
-              </span>
+              <UniTransferLogo size={42} className="shrink-0 drop-shadow-sm" />
               <div className="leading-tight">
                 <div className="text-lg font-bold tracking-tight">UniTransfer</div>
                 <div className="text-[11px] text-blue-200 hidden sm:block">

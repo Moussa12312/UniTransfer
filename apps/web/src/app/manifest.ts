@@ -10,5 +10,13 @@ export default function manifest(): MetadataRoute.Manifest {
     display: 'standalone',
     background_color: '#f3f6fb',
     theme_color: '#0a2558',
+    icons: [
+      {
+        src: '/logo-unitransfer.svg',
+        sizes: 'any',
+        type: 'image/svg+xml',
+        purpose: 'any',
+      },
+    ],
   };
 }

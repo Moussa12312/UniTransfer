@@ -2,7 +2,8 @@
 
 import React, { useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Globe, Lock, Mail, ShieldCheck } from 'lucide-react';
+import { Lock, Mail, ShieldCheck } from 'lucide-react';
+import { UniTransferLogo } from '@/components/UniTransferLogo';
 import { useAuth } from '@/components/providers';
 import { ApiError } from '@/lib/api';
 
@@ -36,8 +37,8 @@ export default function LoginPage() {
     <div className="min-h-screen bg-gradient-to-br from-[#0a2558] via-[#13387d] to-[#1d64f2] flex items-center justify-center p-4">
       <div className="w-full max-w-md bg-white rounded-3xl shadow-2xl overflow-hidden">
         <div className="bg-[#0a2558] text-white px-8 py-7 text-center">
-          <div className="mx-auto h-14 w-14 rounded-2xl bg-blue-500/30 border border-blue-300/30 flex items-center justify-center mb-3">
-            <Globe className="h-8 w-8 text-white" />
+          <div className="mx-auto flex items-center justify-center mb-3">
+            <UniTransferLogo size={64} className="drop-shadow-lg" />
           </div>
           <h1 className="text-2xl font-bold tracking-tight">UniTransfer</h1>
           <p className="text-xs text-blue-200 mt-1">

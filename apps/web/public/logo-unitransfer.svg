@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Logo UniTransfer">
+  <defs>
+    <radialGradient id="utGlobeBg" cx="35%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="48%" stop-color="#1D64F2" />
+      <stop offset="100%" stop-color="#0A2558" />
+    </radialGradient>
+    <linearGradient id="utArrowGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E0F2FE" />
+      <stop offset="100%" stop-color="#93C5FD" />
+    </linearGradient>
+    <linearGradient id="utBadgeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#1D64F2" />
+    </linearGradient>
+    <clipPath id="utGlobeClip">
+      <circle cx="30" cy="30" r="21" />
+    </clipPath>
+  </defs>
+
+  <!-- Outer subtle glow ring -->
+  <circle cx="30" cy="30" r="23.5" stroke="#60A5FA" stroke-opacity="0.35" stroke-width="1.5" />
+
+  <!-- Main globe sphere -->
+  <circle cx="30" cy="30" r="21" fill="url(#utGlobeBg)" />
+
+  <!-- Globe grid lines clipped inside sphere -->
+  <g clip-path="url(#utGlobeClip)" stroke="#E0F2FE" stroke-opacity="0.82" stroke-width="1.5" fill="none">
+    <!-- Equator & latitudes -->
+    <path d="M8 30 H52" />
+    <path d="M11 21 C18 24.5 42 24.5 49 21" />
+    <path d="M11 39 C18 35.5 42 35.5 49 39" />
+    <!-- Central meridian & longitudes -->
+    <path d="M30 8 V52" />
+    <ellipse cx="30" cy="30" rx="10.5" ry="21" />
+    <ellipse cx="30" cy="30" rx="17" ry="21" stroke-opacity="0.45" />
+  </g>
+
+  <!-- Glossy top-left specular reflection -->
+  <ellipse cx="22.5" cy="18.5" rx="8.5" ry="4.5" transform="rotate(-24 22.5 18.5)" fill="#FFFFFF" fill-opacity="0.22" />
+
+  <!-- Orbital international transfer arrows -->
+  <path d="M12 18.5 C18 8.5 34 5.5 45.5 12" stroke="url(#utArrowGrad)" stroke-width="2.6" stroke-linecap="round" />
+  <path d="M43 7.5 L47.2 12.8 L40.8 14.3" stroke="#E0F2FE" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+
+  <path d="M29 53.5 C16.5 53 7.5 43.5 7 31.5" stroke="url(#utArrowGrad)" stroke-width="2.4" stroke-linecap="round" />
+  <path d="M3.8 34.8 L6.9 29.8 L10.8 34.4" stroke="#E0F2FE" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+
+  <!-- Bottom-right security verification checkmark badge -->
+  <circle cx="48" cy="48" r="12.5" fill="#0A2558" />
+  <circle cx="48" cy="48" r="10.2" fill="url(#utBadgeGrad)" stroke="#E0F2FE" stroke-width="1.3" />
+  <path d="M43.2 48.3 L46.6 51.6 L53.2 44.6" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" />
+</svg>
