@@ -1,14 +1,18 @@
 import {
+  BadRequestException,
+  Body,
   Controller,
   Get,
   Param,
   Patch,
   Post,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { NotificationCategory } from '@prisma/client';
+import { Request } from 'express';
 import {
   AuthenticatedUser,
   CurrentUser,
@@ -16,7 +20,7 @@ import {
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { NotificationsService } from './notifications.service';
 
-@ApiTags('Notifications')
+@ApiTags('Notifications & Web Push')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard)
 @Controller('notifications')
@@ -45,5 +49,47 @@ export class NotificationsController {
   @Post('read-all')
   markAllRead(@CurrentUser() user: AuthenticatedUser) {
     return this.service.markAllRead(user.id);
+  }
+
+  @Get('push/vapid-public-key')
+  getVapidKey() {
+    return { publicKey: this.service.getVapidPublicKey() };
+  }
+
+  @Post('push/subscribe')
+  subscribePush(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body()
+    body: {
+      endpoint?: string;
+      keys?: { p256dh?: string; auth?: string };
+    },
+    @Req() req: Request,
+  ) {
+    if (!body?.endpoint || !body?.keys?.p256dh || !body?.keys?.auth) {
+      throw new BadRequestException('Souscription Web Push incomplète');
+    }
+    return this.service.savePushSubscription(
+      user.id,
+      {
+        endpoint: body.endpoint,
+        keys: { p256dh: body.keys.p256dh, auth: body.keys.auth },
+      },
+      req.headers['user-agent'],
+    );
+  }
+
+  @Post('push/unsubscribe')
+  unsubscribePush(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body('endpoint') endpoint: string,
+  ) {
+    if (!endpoint) throw new BadRequestException('Endpoint requis');
+    return this.service.removePushSubscription(user.id, endpoint);
+  }
+
+  @Post('push/test')
+  testPush(@CurrentUser() user: AuthenticatedUser) {
+    return this.service.sendTestPush(user.id);
   }
 }

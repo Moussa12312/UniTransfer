@@ -381,6 +381,26 @@ export class TransfersService {
         tx,
       );
 
+      // Notifier tous les operateurs du pays de destination (cloche + Web Push)
+      await this.notifications.notifyCountryOperators(
+        corridor.destinationCountryId,
+        {
+          category: NotificationCategory.TRANSFER,
+          severity:
+            initialStatus === TransferStatus.AVAILABLE_FOR_PAYOUT
+              ? NotificationSeverity.SUCCESS
+              : NotificationSeverity.INFO,
+          title:
+            initialStatus === TransferStatus.AVAILABLE_FOR_PAYOUT
+              ? `Nouveau transfert disponible (${transfer.reference})`
+              : `Nouveau transfert enregistré (${transfer.reference})`,
+          message: `Montant net à payer : ${netFormatted} (${corridor.name}).`,
+          targetUrl: '/operator/payouts',
+          excludeUserId: actor.id,
+        },
+        tx,
+      );
+
       await this.audit.log(
         {
           actorId: actor.id,
@@ -600,6 +620,21 @@ export class TransfersService {
         },
         tx,
       );
+
+      if (nextStatus === TransferStatus.AVAILABLE_FOR_PAYOUT) {
+        await this.notifications.notifyCountryOperators(
+          transfer.destinationCountryId,
+          {
+            category: NotificationCategory.TRANSFER,
+            severity: NotificationSeverity.SUCCESS,
+            title: `Transfert disponible pour retrait (${transfer.reference})`,
+            message: 'Les fonds sont confirmés à destination. Prêt pour paiement.',
+            targetUrl: '/operator/payouts',
+          },
+          tx,
+        );
+      }
+
       return updated;
     });
   }
@@ -1119,6 +1154,20 @@ export class TransfersService {
         },
         tx,
       );
+
+      if (transfer.originOperatorId !== actor.id) {
+        await this.notifications.notifyUser(
+          {
+            userId: transfer.originOperatorId,
+            category: NotificationCategory.PAYOUT,
+            severity: NotificationSeverity.SUCCESS,
+            title: `Transfert ${transfer.reference} payé`,
+            message: `Paiement confirmé au bénéficiaire (${paidFormatted}).`,
+            targetUrl: '/operator/history',
+          },
+          tx,
+        );
+      }
 
       await this.audit.log(
         {

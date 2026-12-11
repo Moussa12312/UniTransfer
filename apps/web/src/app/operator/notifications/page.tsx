@@ -4,6 +4,7 @@ import React from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Bell, CheckCheck } from 'lucide-react';
 import { AppShell } from '@/components/AppShell';
+import { PushToggleCard } from '@/components/PushToggleCard';
 import { apiFetch } from '@/lib/api';
 
 export default function OperatorNotificationsPage() {
@@ -46,7 +47,9 @@ export default function OperatorNotificationsPage() {
 
   return (
     <AppShell requiredRole="OPERATOR" title="Notifications" showBackToHome>
-      <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs">
+      <div className="space-y-4">
+        <PushToggleCard />
+        <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs">
         <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
           <div className="flex items-center gap-2 font-bold text-[#0a2558]">
             <Bell className="h-5 w-5" />
@@ -93,6 +96,7 @@ export default function OperatorNotificationsPage() {
             ))}
           </div>
         )}
+        </div>
       </div>
     </AppShell>
   );

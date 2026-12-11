@@ -4,6 +4,7 @@ import React from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, Bell, CheckCheck } from 'lucide-react';
 import { AppShell } from '@/components/AppShell';
+import { PushToggleCard } from '@/components/PushToggleCard';
 import { apiFetch } from '@/lib/api';
 
 export default function OwnerNotificationsPage() {
@@ -73,6 +74,7 @@ export default function OwnerNotificationsPage() {
   return (
     <AppShell requiredRole="OWNER" title="Notifications & Litiges" showBackToHome>
       <div className="space-y-6">
+        <PushToggleCard />
         {openDisputes.length > 0 && (
           <section className="bg-amber-50 border border-amber-300 rounded-2xl p-5 space-y-3">
             <div className="flex items-center gap-2 font-bold text-amber-900">

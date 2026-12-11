@@ -11,6 +11,7 @@ import {
   LogOut,
   ShieldCheck,
   User as UserIcon,
+  WifiOff,
 } from 'lucide-react';
 import { UniTransferLogo } from './UniTransferLogo';
 import { useAuth } from './providers';
@@ -29,7 +30,7 @@ export function AppShell({
   showBackToHome = false,
   children,
 }: AppShellProps) {
-  const { user, loading, logout } = useAuth();
+  const { user, loading, isOffline, logout } = useAuth();
   const router = useRouter();
   const pathname = usePathname();
 
@@ -47,8 +48,9 @@ export function AppShell({
     queryKey: ['notifications-badge', user?.id],
     queryFn: () =>
       apiFetch<{ unreadCount: number }>('/notifications?limit=1'),
-    enabled: Boolean(user),
-    refetchInterval: 30_000,
+    enabled: Boolean(user) && !isOffline,
+    refetchInterval: 10_000,
+    refetchOnWindowFocus: true,
   });
 
   if (loading || !user || user.role !== requiredRole) {
@@ -164,6 +166,19 @@ export function AppShell({
           </div>
         </div>
       </header>
+
+      {/* Bandeau Mode Hors Ligne (Section 18.5 : consultation cachee autorisee, aucune finalisation financiere hors ligne) */}
+      {isOffline && (
+        <div
+          role="status"
+          className="bg-amber-500 text-slate-950 px-4 py-2 text-xs font-bold flex items-center justify-center gap-2 text-center"
+        >
+          <WifiOff className="h-4 w-4 shrink-0" />
+          <span>
+            Mode hors ligne actif — Consultation des données en cache disponible. Les validations financières reprendront au retour du réseau.
+          </span>
+        </div>
+      )}
 
       {/* Contenu principal */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-5 min-w-0">
