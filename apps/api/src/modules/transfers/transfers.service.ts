@@ -1,0 +1,1266 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import {
+  CashMovementType,
+  CorridorStatus,
+  NotificationCategory,
+  NotificationSeverity,
+  TicketStatus,
+  TransferStatus,
+  UserRole,
+  WithdrawalMode,
+} from '@prisma/client';
+import {
+  calculateTransferQuote,
+  canTransitionTicket,
+  canTransitionTransfer,
+  formatMoneyDisplay,
+  TRANSFER_STATUS,
+  TICKET_STATUS,
+} from '@unitransfer/shared';
+import PDFDocument from 'pdfkit';
+import * as QRCode from 'qrcode';
+import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
+import { PrismaService } from '../../common/prisma/prisma.service';
+import {
+  generateReference,
+  generateTicketCode,
+} from '../../common/utils/reference.util';
+import { AuditService } from '../audit/audit.service';
+import { NotificationsService } from '../notifications/notifications.service';
+
+@Injectable()
+export class TransfersService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+    private readonly notifications: NotificationsService,
+  ) {}
+
+  async quote(corridorId: string, principalOriginMinorStr: string) {
+    const corridor = await this.prisma.corridor.findUnique({
+      where: { id: corridorId },
+      include: {
+        originCountry: true,
+        destinationCountry: true,
+        exchangeRates: {
+          where: { isActive: true },
+          orderBy: { effectiveFrom: 'desc' },
+          take: 1,
+        },
+        feeRules: {
+          where: { isActive: true },
+          orderBy: { effectiveFrom: 'desc' },
+          take: 1,
+        },
+      },
+    });
+    if (!corridor) throw new NotFoundException('Corridor introuvable');
+    if (corridor.status !== CorridorStatus.ACTIVE) {
+      throw new BadRequestException('Ce corridor est actuellement suspendu ou fermé');
+    }
+
+    const rateRec = corridor.exchangeRates[0];
+    const feeRec = corridor.feeRules[0];
+    if (!rateRec || !feeRec) {
+      throw new BadRequestException(
+        'Taux de change ou règle de frais manquante sur ce corridor',
+      );
+    }
+
+    const [originCurrency, destCurrency] = await Promise.all([
+      this.prisma.currency.findUniqueOrThrow({
+        where: { code: corridor.originCurrencyCode },
+      }),
+      this.prisma.currency.findUniqueOrThrow({
+        where: { code: corridor.destinationCurrencyCode },
+      }),
+    ]);
+
+    const principalOriginMinor = BigInt(principalOriginMinorStr);
+    if (
+      principalOriginMinor < corridor.minAmountOriginMinor ||
+      principalOriginMinor > corridor.maxAmountOriginMinor
+    ) {
+      throw new BadRequestException(
+        `Le montant doit être compris entre ${formatMoneyDisplay(corridor.minAmountOriginMinor, originCurrency.decimals, originCurrency.symbol)} et ${formatMoneyDisplay(corridor.maxAmountOriginMinor, originCurrency.decimals, originCurrency.symbol)}`,
+      );
+    }
+
+    const calc = calculateTransferQuote({
+      principalOriginMinor,
+      originDecimals: originCurrency.decimals,
+      destinationDecimals: destCurrency.decimals,
+      exchangeRate: rateRec.rate.toString(),
+      feeFixedOriginMinor: feeRec.feeFixedOriginMinor,
+      feePercentBps: feeRec.feePercentBps,
+      commissionFixedOriginMinor: feeRec.commissionFixedOriginMinor,
+      commissionPercentBps: feeRec.commissionPercentBps,
+    });
+
+    return {
+      corridorId: corridor.id,
+      corridorName: corridor.name,
+      originCurrency,
+      destinationCurrency: destCurrency,
+      rateVersionId: rateRec.id,
+      feeRuleVersionId: feeRec.id,
+      allowedWithdrawalModes: corridor.allowedWithdrawalModes,
+      ...calc,
+    };
+  }
+
+  async createTransfer(
+    dto: {
+      corridorId: string;
+      principalOriginMinor: string;
+      originPaymentMethodId: string;
+      plannedDestPaymentMethodId?: string;
+      withdrawalMode: WithdrawalMode;
+      sender: {
+        firstName: string;
+        lastName: string;
+        phone: string;
+        idType?: string;
+        idNumber?: string;
+      };
+      beneficiary: {
+        firstName: string;
+        lastName: string;
+        phone: string;
+        idType?: string;
+        idNumber?: string;
+      };
+      confirmFundsReceived: boolean;
+      notes?: string;
+    },
+    actor: AuthenticatedUser,
+    idempotencyKey?: string,
+  ) {
+    if (!dto.confirmFundsReceived) {
+      throw new BadRequestException(
+        "L'opérateur doit confirmer la réception effective des fonds avant création",
+      );
+    }
+    if (!actor.agencyId || !actor.countryId) {
+      throw new ForbiddenException(
+        'Votre compte doit être rattaché à un pays et une agence pour créer un transfert',
+      );
+    }
+
+    if (idempotencyKey) {
+      const existingKey = await this.prisma.idempotencyKey.findUnique({
+        where: { key: idempotencyKey },
+      });
+      if (existingKey?.responseBody) {
+        return existingKey.responseBody;
+      }
+    }
+
+    const quote = await this.quote(dto.corridorId, dto.principalOriginMinor);
+    const corridor = await this.prisma.corridor.findUniqueOrThrow({
+      where: { id: dto.corridorId },
+    });
+
+    if (actor.role === UserRole.OPERATOR && corridor.originCountryId !== actor.countryId) {
+      throw new ForbiddenException(
+        "Vous ne pouvez initier un transfert que depuis votre pays d'affectation",
+      );
+    }
+
+    if (!corridor.allowedWithdrawalModes.includes(dto.withdrawalMode)) {
+      throw new BadRequestException(
+        `Le mode de retrait ${dto.withdrawalMode} n'est pas autorisé sur ce corridor`,
+      );
+    }
+
+    // Verification que l'operateur est autorise a utiliser le moyen d'origine
+    const originMethod = await this.prisma.paymentMethod.findUnique({
+      where: { id: dto.originPaymentMethodId },
+    });
+    if (
+      !originMethod ||
+      !originMethod.isActive ||
+      originMethod.countryId !== corridor.originCountryId ||
+      originMethod.currencyCode !== corridor.originCurrencyCode
+    ) {
+      throw new BadRequestException("Moyen de collecte d'origine invalide ou inactif");
+    }
+
+    if (actor.role === UserRole.OPERATOR) {
+      const assigned = await this.prisma.operatorPaymentMethod.findUnique({
+        where: {
+          userId_paymentMethodId: {
+            userId: actor.id,
+            paymentMethodId: originMethod.id,
+          },
+        },
+      });
+      if (!assigned || !assigned.isActive) {
+        throw new ForbiddenException("Vous n'êtes pas autorisé à utiliser ce moyen de paiement");
+      }
+    }
+
+    const initialStatus = corridor.autoAvailableOnOriginReceipt
+      ? TransferStatus.AVAILABLE_FOR_PAYOUT
+      : TransferStatus.PENDING_DESTINATION_SETTLEMENT;
+
+    const result = await this.prisma.$transaction(async (tx) => {
+      // Verrouiller le compte de liquidite d'origine de l'operateur
+      let originAccount = await tx.liquidityAccount.findUnique({
+        where: {
+          countryId_agencyId_operatorId_currencyCode_paymentMethodId: {
+            countryId: actor.countryId!,
+            agencyId: actor.agencyId!,
+            operatorId: actor.id,
+            currencyCode: corridor.originCurrencyCode,
+            paymentMethodId: originMethod.id,
+          },
+        },
+      });
+
+      if (!originAccount) {
+        originAccount = await tx.liquidityAccount.create({
+          data: {
+            countryId: actor.countryId!,
+            agencyId: actor.agencyId!,
+            operatorId: actor.id,
+            currencyCode: corridor.originCurrencyCode,
+            paymentMethodId: originMethod.id,
+          },
+        });
+      }
+
+      await tx.$queryRaw`
+        SELECT id FROM "LiquidityAccount" WHERE id = ${originAccount.id} FOR UPDATE
+      `;
+      const lockedAcc = await tx.liquidityAccount.findUniqueOrThrow({
+        where: { id: originAccount.id },
+      });
+
+      const sender = await tx.customerParty.create({
+        data: {
+          firstName: dto.sender.firstName.trim(),
+          lastName: dto.sender.lastName.trim(),
+          phone: dto.sender.phone.trim(),
+          countryId: corridor.originCountryId,
+          idType: dto.sender.idType?.trim(),
+          idNumber: dto.sender.idNumber?.trim(),
+        },
+      });
+
+      const beneficiary = await tx.customerParty.create({
+        data: {
+          firstName: dto.beneficiary.firstName.trim(),
+          lastName: dto.beneficiary.lastName.trim(),
+          phone: dto.beneficiary.phone.trim(),
+          countryId: corridor.destinationCountryId,
+          idType: dto.beneficiary.idType?.trim(),
+          idNumber: dto.beneficiary.idNumber?.trim(),
+        },
+      });
+
+      const reference = generateReference('UT');
+      const now = new Date();
+
+      const transfer = await tx.transfer.create({
+        data: {
+          reference,
+          corridorId: corridor.id,
+          originCountryId: corridor.originCountryId,
+          destinationCountryId: corridor.destinationCountryId,
+          originAgencyId: actor.agencyId!,
+          originOperatorId: actor.id,
+          senderId: sender.id,
+          beneficiaryId: beneficiary.id,
+          originPaymentMethodId: originMethod.id,
+          plannedDestPaymentMethodId: dto.plannedDestPaymentMethodId ?? null,
+          withdrawalMode: dto.withdrawalMode,
+          status: initialStatus,
+          originReceivedAt: now,
+          availableAt:
+            initialStatus === TransferStatus.AVAILABLE_FOR_PAYOUT ? now : null,
+          notes: dto.notes?.trim(),
+          financialSnapshot: {
+            create: {
+              originCurrencyCode: corridor.originCurrencyCode,
+              destinationCurrencyCode: corridor.destinationCurrencyCode,
+              originDecimals: quote.originCurrency.decimals,
+              destinationDecimals: quote.destinationCurrency.decimals,
+              principalOriginMinor: quote.principalOriginMinor,
+              feeOriginMinor: quote.feeOriginMinor,
+              totalPaidOriginMinor: quote.totalPaidOriginMinor,
+              commissionOriginMinor: quote.commissionOriginMinor,
+              exchangeRate: quote.exchangeRate,
+              grossDestinationMinor: quote.grossDestinationMinor,
+              netPayoutDestMinor: quote.netPayoutDestinationMinor,
+              exchangeRateId: quote.rateVersionId,
+              feeRuleId: quote.feeRuleVersionId,
+            },
+          },
+          events: {
+            create: [
+              {
+                fromStatus: null,
+                toStatus: TransferStatus.FUNDS_RECEIVED_ORIGIN,
+                actorId: actor.id,
+                reason: 'Fonds reçus à l’origine et transfert enregistré',
+              },
+              {
+                fromStatus: TransferStatus.FUNDS_RECEIVED_ORIGIN,
+                toStatus: initialStatus,
+                actorId: actor.id,
+                reason: corridor.autoAvailableOnOriginReceipt
+                  ? 'Règle corridor : disponible immédiatement pour retrait'
+                  : 'En attente de règlement / mise à disposition à destination',
+              },
+            ],
+          },
+        },
+        include: {
+          corridor: { include: { originCountry: true, destinationCountry: true } },
+          sender: true,
+          beneficiary: true,
+          originPaymentMethod: true,
+          plannedDestPaymentMethod: true,
+          financialSnapshot: true,
+          events: true,
+        },
+      });
+
+      // Crediter la caisse d'origine du montant total remis par l'expediteur
+      const newBalance = lockedAcc.calculatedBalanceMinor + quote.totalPaidOriginMinor;
+      await tx.liquidityAccount.update({
+        where: { id: lockedAcc.id },
+        data: { calculatedBalanceMinor: newBalance },
+      });
+
+      await tx.cashMovement.create({
+        data: {
+          reference: generateReference('MOV'),
+          liquidityAccountId: lockedAcc.id,
+          type: CashMovementType.TRANSFER_ORIGIN_IN,
+          amountDeltaMinor: quote.totalPaidOriginMinor,
+          balanceAfterMinor: newBalance,
+          transferId: transfer.id,
+          sourceOrDest: `Expéditeur: ${sender.firstName} ${sender.lastName}`,
+          reason: `Collecte transfert ${transfer.reference}`,
+          actorId: actor.id,
+        },
+      });
+
+      // Notifications & SMS traces (Section 6.7)
+      const netFormatted = formatMoneyDisplay(
+        quote.netPayoutDestinationMinor,
+        quote.destinationCurrency.decimals,
+        quote.destinationCurrency.symbol,
+      );
+
+      await this.notifications.logSmsNotification(
+        {
+          recipient: sender.phone,
+          templateCode: 'TRANSFER_CREATED_SENDER',
+          payloadSummary: `Ref ${transfer.reference} reçu. Montant net bénéficiaire: ${netFormatted}`,
+        },
+        tx,
+      );
+
+      await this.notifications.notifyAllOwners(
+        {
+          category: NotificationCategory.TRANSFER,
+          severity: NotificationSeverity.INFO,
+          title: `Nouveau transfert ${transfer.reference}`,
+          message: `${actor.firstName} ${actor.lastName} a créé un transfert (${corridor.name}) de ${netFormatted} net.`,
+          targetUrl: `/owner/transfers`,
+        },
+        tx,
+      );
+
+      await this.audit.log(
+        {
+          actorId: actor.id,
+          actorRole: actor.role,
+          action: 'TRANSFER_CREATED',
+          entityType: 'Transfer',
+          entityId: transfer.id,
+          afterJson: {
+            reference: transfer.reference,
+            status: transfer.status,
+            totalPaidOriginMinor: quote.totalPaidOriginMinor,
+            netPayoutDestMinor: quote.netPayoutDestinationMinor,
+          },
+        },
+        tx,
+      );
+
+      if (idempotencyKey) {
+        await tx.idempotencyKey.create({
+          data: {
+            key: idempotencyKey,
+            actorId: actor.id,
+            endpoint: 'POST /transfers',
+            requestHash: transfer.reference,
+            responseCode: 201,
+            responseBody: JSON.parse(
+              JSON.stringify(transfer, (_k, v) =>
+                typeof v === 'bigint' ? v.toString() : v,
+              ),
+            ),
+            expiresAt: new Date(Date.now() + 24 * 3600 * 1000),
+          },
+        });
+      }
+
+      return transfer;
+    });
+
+    return result;
+  }
+
+  async listTransfers(
+    user: AuthenticatedUser,
+    filters?: {
+      search?: string;
+      status?: TransferStatus;
+      corridorId?: string;
+      countryId?: string;
+      limit?: number;
+    },
+  ) {
+    const take = Math.min(Math.max(filters?.limit ?? 50, 1), 200);
+    const search = filters?.search?.trim();
+
+    const scopeWhere =
+      user.role === UserRole.OPERATOR
+        ? {
+            OR: [
+              { originOperatorId: user.id },
+              ...(user.countryId ? [{ destinationCountryId: user.countryId }] : []),
+            ],
+          }
+        : {};
+
+    return this.prisma.transfer.findMany({
+      where: {
+        AND: [
+          scopeWhere,
+          ...(filters?.status ? [{ status: filters.status }] : []),
+          ...(filters?.corridorId ? [{ corridorId: filters.corridorId }] : []),
+          ...(filters?.countryId
+            ? [
+                {
+                  OR: [
+                    { originCountryId: filters.countryId },
+                    { destinationCountryId: filters.countryId },
+                  ],
+                },
+              ]
+            : []),
+          ...(search
+            ? [
+                {
+                  OR: [
+                    { reference: { contains: search, mode: 'insensitive' as const } },
+                    {
+                      beneficiary: {
+                        OR: [
+                          { firstName: { contains: search, mode: 'insensitive' as const } },
+                          { lastName: { contains: search, mode: 'insensitive' as const } },
+                          { phone: { contains: search, mode: 'insensitive' as const } },
+                        ],
+                      },
+                    },
+                    {
+                      sender: {
+                        OR: [
+                          { firstName: { contains: search, mode: 'insensitive' as const } },
+                          { lastName: { contains: search, mode: 'insensitive' as const } },
+                          { phone: { contains: search, mode: 'insensitive' as const } },
+                        ],
+                      },
+                    },
+                    {
+                      tickets: {
+                        some: { code: { contains: search, mode: 'insensitive' as const } },
+                      },
+                    },
+                  ],
+                },
+              ]
+            : []),
+        ],
+      },
+      include: {
+        corridor: { include: { originCountry: true, destinationCountry: true } },
+        sender: true,
+        beneficiary: true,
+        originOperator: { select: { id: true, firstName: true, lastName: true, operatorCode: true } },
+        originAgency: { select: { id: true, code: true, name: true } },
+        originPaymentMethod: true,
+        plannedDestPaymentMethod: true,
+        financialSnapshot: true,
+        tickets: { orderBy: { createdAt: 'desc' }, take: 3 },
+        payout: { include: { paymentMethod: true, operator: { select: { firstName: true, lastName: true } } } },
+      },
+      orderBy: { createdAt: 'desc' },
+      take,
+    });
+  }
+
+  async getTransferById(id: string, user: AuthenticatedUser) {
+    const transfer = await this.prisma.transfer.findUnique({
+      where: { id },
+      include: {
+        corridor: { include: { originCountry: true, destinationCountry: true } },
+        sender: true,
+        beneficiary: true,
+        originAgency: true,
+        originOperator: { select: { id: true, firstName: true, lastName: true, operatorCode: true } },
+        originPaymentMethod: true,
+        plannedDestPaymentMethod: true,
+        financialSnapshot: true,
+        events: { orderBy: { createdAt: 'asc' } },
+        tickets: { orderBy: { createdAt: 'desc' } },
+        payout: {
+          include: {
+            paymentMethod: true,
+            agency: true,
+            operator: { select: { id: true, firstName: true, lastName: true } },
+          },
+        },
+        paymentMethodChanges: { orderBy: { createdAt: 'desc' } },
+      },
+    });
+    if (!transfer) throw new NotFoundException('Transfert introuvable');
+
+    if (
+      user.role === UserRole.OPERATOR &&
+      transfer.originOperatorId !== user.id &&
+      transfer.destinationCountryId !== user.countryId
+    ) {
+      throw new ForbiddenException('Accès non autorisé à ce transfert');
+    }
+    return transfer;
+  }
+
+  async transitionStatus(
+    id: string,
+    nextStatus: TransferStatus,
+    reason: string,
+    actor: AuthenticatedUser,
+  ) {
+    const transfer = await this.prisma.transfer.findUnique({ where: { id } });
+    if (!transfer) throw new NotFoundException('Transfert introuvable');
+
+    if (
+      !canTransitionTransfer(
+        transfer.status as (typeof TRANSFER_STATUS)[keyof typeof TRANSFER_STATUS],
+        nextStatus as (typeof TRANSFER_STATUS)[keyof typeof TRANSFER_STATUS],
+      )
+    ) {
+      throw new BadRequestException(
+        `Transition de statut interdite : ${transfer.status} -> ${nextStatus}`,
+      );
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.transfer.update({
+        where: { id },
+        data: {
+          status: nextStatus,
+          ...(nextStatus === TransferStatus.AVAILABLE_FOR_PAYOUT
+            ? { availableAt: new Date() }
+            : {}),
+        },
+      });
+      await tx.transferEvent.create({
+        data: {
+          transferId: id,
+          fromStatus: transfer.status,
+          toStatus: nextStatus,
+          actorId: actor.id,
+          reason,
+        },
+      });
+      await this.audit.log(
+        {
+          actorId: actor.id,
+          actorRole: actor.role,
+          action: `TRANSFER_STATUS_${nextStatus}`,
+          entityType: 'Transfer',
+          entityId: id,
+          beforeJson: { status: transfer.status },
+          afterJson: { status: nextStatus },
+          reason,
+        },
+        tx,
+      );
+      return updated;
+    });
+  }
+
+  // ---------------- TICKETS DE RETRAIT (Section 8) ----------------
+  async issueTicket(transferId: string, actor: AuthenticatedUser) {
+    if (!actor.agencyId) {
+      throw new ForbiddenException('Agence requise pour émettre un ticket');
+    }
+
+    const transfer = await this.prisma.transfer.findUnique({
+      where: { id: transferId },
+      include: { corridor: true, financialSnapshot: true, beneficiary: true },
+    });
+    if (!transfer) throw new NotFoundException('Transfert introuvable');
+
+    if (
+      actor.role === UserRole.OPERATOR &&
+      transfer.destinationCountryId !== actor.countryId
+    ) {
+      throw new ForbiddenException(
+        'Seul un opérateur du pays de destination peut émettre un ticket de retrait',
+      );
+    }
+
+    if (transfer.status !== TransferStatus.AVAILABLE_FOR_PAYOUT) {
+      throw new BadRequestException(
+        `Impossible d'émettre un ticket : statut actuel ${transfer.status}`,
+      );
+    }
+
+    const code = generateTicketCode();
+    const expiresAt = new Date(
+      Date.now() + transfer.corridor.ticketValidityMinutes * 60_000,
+    );
+    const qrPayload = JSON.stringify({
+      type: 'UNITRANSFER_TICKET',
+      code,
+      ref: transfer.reference,
+    });
+
+    return this.prisma.$transaction(async (tx) => {
+      const ticket = await tx.withdrawalTicket.create({
+        data: {
+          code,
+          transferId: transfer.id,
+          issuerOperatorId: actor.id,
+          issuerAgencyId: actor.agencyId!,
+          expiresAt,
+          status: TicketStatus.VALID,
+          qrPayload,
+        },
+      });
+
+      await tx.transfer.update({
+        where: { id: transfer.id },
+        data: { status: TransferStatus.TICKET_ISSUED },
+      });
+
+      await tx.transferEvent.create({
+        data: {
+          transferId: transfer.id,
+          fromStatus: transfer.status,
+          toStatus: TransferStatus.TICKET_ISSUED,
+          actorId: actor.id,
+          reason: `Ticket ${code} émis (expire le ${expiresAt.toISOString()})`,
+        },
+      });
+
+      await this.audit.log(
+        {
+          actorId: actor.id,
+          actorRole: actor.role,
+          action: 'TICKET_ISSUED',
+          entityType: 'WithdrawalTicket',
+          entityId: ticket.id,
+          afterJson: { code, transferId: transfer.id, expiresAt },
+        },
+        tx,
+      );
+
+      const qrDataUrl = await QRCode.toDataURL(qrPayload);
+      return { ...ticket, qrDataUrl };
+    });
+  }
+
+  /**
+   * Validation d'un ticket (Section 8.3 & 12.4).
+   * REGLE NON NEGOCIABLE : La validation d'un ticket NE VAUT JAMAIS PAIEMENT et NE DEBITE AUCUNE CAISSE.
+   */
+  async validateTicket(codeInput: string, actor: AuthenticatedUser) {
+    const code = codeInput.trim().toUpperCase();
+    const ticket = await this.prisma.withdrawalTicket.findUnique({
+      where: { code },
+      include: {
+        transfer: {
+          include: {
+            beneficiary: true,
+            financialSnapshot: true,
+            corridor: true,
+          },
+        },
+      },
+    });
+    if (!ticket) throw new NotFoundException('Ticket introuvable');
+
+    if (
+      actor.role === UserRole.OPERATOR &&
+      ticket.transfer.destinationCountryId !== actor.countryId
+    ) {
+      throw new ForbiddenException('Ce ticket ne concerne pas votre pays');
+    }
+
+    if (ticket.expiresAt < new Date()) {
+      if (ticket.status === TicketStatus.VALID) {
+        await this.prisma.withdrawalTicket.update({
+          where: { id: ticket.id },
+          data: { status: TicketStatus.EXPIRED },
+        });
+      }
+      throw new BadRequestException('Ce ticket est expiré');
+    }
+
+    if (
+      !canTransitionTicket(
+        ticket.status as (typeof TICKET_STATUS)[keyof typeof TICKET_STATUS],
+        TICKET_STATUS.PRESENTED_VALIDATED,
+      )
+    ) {
+      throw new ConflictException(
+        `Ticket non validable (statut actuel : ${ticket.status})`,
+      );
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const updatedTicket = await tx.withdrawalTicket.update({
+        where: { id: ticket.id },
+        data: {
+          status: TicketStatus.PRESENTED_VALIDATED,
+          validatorOperatorId: actor.id,
+          validatorAgencyId: actor.agencyId,
+          validatedAt: new Date(),
+        },
+      });
+
+      // Le transfert passe a TICKET_VALIDATED (JAMAIS PAID ici !)
+      await tx.transfer.update({
+        where: { id: ticket.transferId },
+        data: { status: TransferStatus.TICKET_VALIDATED },
+      });
+
+      await tx.transferEvent.create({
+        data: {
+          transferId: ticket.transferId,
+          fromStatus: ticket.transfer.status,
+          toStatus: TransferStatus.TICKET_VALIDATED,
+          actorId: actor.id,
+          reason: `Ticket ${ticket.code} vérifié et validé (en attente de remise des fonds)`,
+        },
+      });
+
+      await this.audit.log(
+        {
+          actorId: actor.id,
+          actorRole: actor.role,
+          action: 'TICKET_VALIDATED',
+          entityType: 'WithdrawalTicket',
+          entityId: ticket.id,
+          beforeJson: { status: ticket.status },
+          afterJson: { status: updatedTicket.status },
+        },
+        tx,
+      );
+
+      return {
+        ticket: updatedTicket,
+        transfer: ticket.transfer,
+        warning:
+          'Ticket validé uniquement. Procédez maintenant au paiement effectif dans « Retrait / Paiement ».',
+      };
+    });
+  }
+
+  // ---------------- PAIEMENT ATOMIQUE ANTI-DOUBLE PAIEMENT (Section 7 & 21.3) ----------------
+  async executePayout(
+    transferId: string,
+    dto: {
+      paymentMethodId: string;
+      beneficiaryIdVerified: boolean;
+      beneficiaryIdType?: string;
+      beneficiaryIdNumber?: string;
+      proofReference?: string;
+      switchReason?: string;
+      beneficiaryConsentToSwitch?: boolean;
+      ticketCode?: string;
+    },
+    actor: AuthenticatedUser,
+    idempotencyKey?: string,
+  ) {
+    if (!dto.beneficiaryIdVerified) {
+      throw new BadRequestException(
+        "La vérification d'identité du bénéficiaire est obligatoire avant remise des fonds",
+      );
+    }
+    if (!actor.agencyId || !actor.countryId) {
+      throw new ForbiddenException('Opérateur non affecté à une agence');
+    }
+
+    if (idempotencyKey) {
+      const existing = await this.prisma.idempotencyKey.findUnique({
+        where: { key: idempotencyKey },
+      });
+      if (existing?.responseBody) {
+        return existing.responseBody;
+      }
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      // 1. Verrou atomique pessimiste sur le transfert
+      const lockTransfer = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "Transfer" WHERE id = ${transferId} FOR UPDATE
+      `;
+      if (lockTransfer.length === 0) {
+        throw new NotFoundException('Transfert introuvable');
+      }
+
+      const transfer = await tx.transfer.findUniqueOrThrow({
+        where: { id: transferId },
+        include: {
+          corridor: true,
+          financialSnapshot: true,
+          beneficiary: true,
+          sender: true,
+          payout: true,
+          tickets: { orderBy: { createdAt: 'desc' } },
+        },
+      });
+
+      // 2. Controles anti-double paiement et statut
+      if (transfer.payout || transfer.status === TransferStatus.PAID) {
+        throw new ConflictException({
+          code: 'TRANSFER_ALREADY_PAID',
+          message: 'Ce transfert a déjà été payé et ne peut pas être payé une seconde fois.',
+        });
+      }
+
+      const payableStatuses: TransferStatus[] = [
+        TransferStatus.AVAILABLE_FOR_PAYOUT,
+        TransferStatus.TICKET_VALIDATED,
+      ];
+      if (!payableStatuses.includes(transfer.status)) {
+        throw new ConflictException({
+          code: 'TRANSFER_NOT_PAYABLE',
+          message: `Paiement refusé : statut actuel ${transfer.status}`,
+        });
+      }
+
+      if (
+        actor.role === UserRole.OPERATOR &&
+        transfer.destinationCountryId !== actor.countryId
+      ) {
+        throw new ForbiddenException(
+          'Ce transfert ne peut être payé que dans son pays de destination',
+        );
+      }
+
+      const snapshot = transfer.financialSnapshot;
+      if (!snapshot) {
+        throw new BadRequestException('Instantané financier introuvable');
+      }
+
+      // 3. Controle du moyen de paiement (Option C : changement explicite avec accord beneficiaire)
+      const isSwitchedMethod =
+        transfer.plannedDestPaymentMethodId !== null &&
+        transfer.plannedDestPaymentMethodId !== dto.paymentMethodId;
+
+      if (isSwitchedMethod) {
+        if (!transfer.corridor.allowDestinationMethodSwitch) {
+          throw new ForbiddenException(
+            'Le changement de moyen de paiement à destination est interdit sur ce corridor',
+          );
+        }
+        if (!dto.beneficiaryConsentToSwitch || !dto.switchReason?.trim()) {
+          throw new BadRequestException(
+            "Le changement de moyen de paiement requiert l'accord explicite du bénéficiaire et un motif",
+          );
+        }
+      }
+
+      // 4. Verrou atomique sur le compte de liquidite de l'operateur pour ce moyen/devise precis
+      const account = await tx.liquidityAccount.findUnique({
+        where: {
+          countryId_agencyId_operatorId_currencyCode_paymentMethodId: {
+            countryId: actor.countryId!,
+            agencyId: actor.agencyId!,
+            operatorId: actor.id,
+            currencyCode: snapshot.destinationCurrencyCode,
+            paymentMethodId: dto.paymentMethodId,
+          },
+        },
+        include: { paymentMethod: true, currency: true },
+      });
+
+      if (!account || !account.isActive) {
+        throw new ForbiddenException(
+          "Vous ne disposez pas d'un compte de liquidité actif pour ce moyen de paiement",
+        );
+      }
+
+      await tx.$queryRaw`
+        SELECT id FROM "LiquidityAccount" WHERE id = ${account.id} FOR UPDATE
+      `;
+      const lockedAccount = await tx.liquidityAccount.findUniqueOrThrow({
+        where: { id: account.id },
+        include: { paymentMethod: true, currency: true },
+      });
+
+      const availableMinor =
+        lockedAccount.calculatedBalanceMinor - lockedAccount.reservedBalanceMinor;
+
+      if (availableMinor < snapshot.netPayoutDestMinor) {
+        // Proposer uniquement les alternatives autorisees et suffisamment approvisionnees (Section 7.5)
+        const alternatives = transfer.corridor.allowDestinationMethodSwitch
+          ? (
+              await tx.liquidityAccount.findMany({
+                where: {
+                  operatorId: actor.id,
+                  countryId: actor.countryId!,
+                  currencyCode: snapshot.destinationCurrencyCode,
+                  isActive: true,
+                  paymentMethodId: { not: dto.paymentMethodId },
+                },
+                include: { paymentMethod: true },
+              })
+            )
+              .filter(
+                (a) =>
+                  a.calculatedBalanceMinor - a.reservedBalanceMinor >=
+                  snapshot.netPayoutDestMinor,
+              )
+              .map((a) => ({
+                paymentMethodId: a.paymentMethodId,
+                name: a.paymentMethod.name,
+                availableMinor: (
+                  a.calculatedBalanceMinor - a.reservedBalanceMinor
+                ).toString(),
+              }))
+          : [];
+
+        throw new ConflictException({
+          code: 'INSUFFICIENT_LIQUIDITY',
+          message: `Solde disponible insuffisant sur ${lockedAccount.paymentMethod.name}`,
+          requiredMinor: snapshot.netPayoutDestMinor.toString(),
+          availableMinor: availableMinor.toString(),
+          availableAlternatives: alternatives,
+        });
+      }
+
+      // 5. Validation ticket associe si present
+      let consumedTicketId: string | null = null;
+      if (transfer.status === TransferStatus.TICKET_VALIDATED || dto.ticketCode) {
+        const ticket = transfer.tickets.find(
+          (t) =>
+            t.status === TicketStatus.PRESENTED_VALIDATED &&
+            (!dto.ticketCode || t.code === dto.ticketCode.trim().toUpperCase()),
+        );
+        if (!ticket) {
+          throw new BadRequestException(
+            'Un ticket validé est requis pour payer ce transfert',
+          );
+        }
+        if (ticket.expiresAt < new Date()) {
+          throw new BadRequestException('Le ticket associé est expiré');
+        }
+        await tx.withdrawalTicket.update({
+          where: { id: ticket.id },
+          data: { status: TicketStatus.CONSUMED },
+        });
+        consumedTicketId = ticket.id;
+      }
+
+      // 6. Enregistrement du changement de moyen (Option C) si applicable
+      if (isSwitchedMethod) {
+        await tx.paymentMethodChangeLog.create({
+          data: {
+            transferId: transfer.id,
+            oldPaymentMethodId: transfer.plannedDestPaymentMethodId,
+            newPaymentMethodId: dto.paymentMethodId,
+            reason: dto.switchReason!.trim(),
+            beneficiaryConsent: true,
+            operatorId: actor.id,
+          },
+        });
+      }
+
+      // 7. Debit du compte de liquidite + Creation Payout (UNIQUE transferId) + Statut PAID
+      const newBalance =
+        lockedAccount.calculatedBalanceMinor - snapshot.netPayoutDestMinor;
+
+      await tx.liquidityAccount.update({
+        where: { id: lockedAccount.id },
+        data: { calculatedBalanceMinor: newBalance },
+      });
+
+      const payoutRef = generateReference('PAY');
+      const now = new Date();
+
+      const payout = await tx.payout.create({
+        data: {
+          reference: payoutRef,
+          transferId: transfer.id,
+          ticketId: consumedTicketId,
+          operatorId: actor.id,
+          agencyId: actor.agencyId!,
+          paymentMethodId: dto.paymentMethodId,
+          currencyCode: snapshot.destinationCurrencyCode,
+          amountMinor: snapshot.netPayoutDestMinor,
+          beneficiaryIdVerified: true,
+          beneficiaryIdType: dto.beneficiaryIdType?.trim(),
+          beneficiaryIdNumber: dto.beneficiaryIdNumber?.trim(),
+          proofReference: dto.proofReference?.trim(),
+          paidAt: now,
+        },
+        include: {
+          paymentMethod: true,
+          agency: true,
+          operator: { select: { id: true, firstName: true, lastName: true } },
+        },
+      });
+
+      await tx.cashMovement.create({
+        data: {
+          reference: generateReference('MOV'),
+          liquidityAccountId: lockedAccount.id,
+          type: CashMovementType.TRANSFER_PAYOUT_OUT,
+          amountDeltaMinor: -snapshot.netPayoutDestMinor,
+          balanceAfterMinor: newBalance,
+          transferId: transfer.id,
+          payoutId: payout.id,
+          sourceOrDest: `Bénéficiaire: ${transfer.beneficiary.firstName} ${transfer.beneficiary.lastName}`,
+          reason: `Paiement transfert ${transfer.reference}`,
+          actorId: actor.id,
+        },
+      });
+
+      await tx.transfer.update({
+        where: { id: transfer.id },
+        data: { status: TransferStatus.PAID, paidAt: now },
+      });
+
+      await tx.transferEvent.create({
+        data: {
+          transferId: transfer.id,
+          fromStatus: transfer.status,
+          toStatus: TransferStatus.PAID,
+          actorId: actor.id,
+          reason: `Remise des fonds confirmée via ${lockedAccount.paymentMethod.name} (${payoutRef})`,
+        },
+      });
+
+      // Alerte automatique si le solde passe sous le seuil bas configure
+      const remainingAvailable = newBalance - lockedAccount.reservedBalanceMinor;
+      if (
+        lockedAccount.lowBalanceAlertMinor > 0n &&
+        remainingAvailable <= lockedAccount.lowBalanceAlertMinor
+      ) {
+        const remFormatted = formatMoneyDisplay(
+          remainingAvailable,
+          lockedAccount.currency.decimals,
+          lockedAccount.currency.symbol,
+        );
+        await this.notifications.notifyUser(
+          {
+            userId: actor.id,
+            category: NotificationCategory.ALERT_ANOMALY,
+            severity: NotificationSeverity.WARNING,
+            title: `Solde ${lockedAccount.paymentMethod.name} bas`,
+            message: `Seulement ${remFormatted} disponibles restants.`,
+            targetUrl: '/operator/cashbox',
+          },
+          tx,
+        );
+        await this.notifications.notifyAllOwners(
+          {
+            category: NotificationCategory.ALERT_ANOMALY,
+            severity: NotificationSeverity.WARNING,
+            title: `Caisse faible — ${actor.firstName} ${actor.lastName}`,
+            message: `${lockedAccount.paymentMethod.name} (${lockedAccount.currencyCode}) : ${remFormatted} restants.`,
+            targetUrl: '/owner/operators',
+          },
+          tx,
+        );
+      }
+
+      const paidFormatted = formatMoneyDisplay(
+        snapshot.netPayoutDestMinor,
+        lockedAccount.currency.decimals,
+        lockedAccount.currency.symbol,
+      );
+
+      await this.notifications.logSmsNotification(
+        {
+          recipient: transfer.beneficiary.phone,
+          templateCode: 'TRANSFER_PAID_BENEFICIARY',
+          payloadSummary: `Paiement confirmé (${transfer.reference}) : ${paidFormatted}`,
+        },
+        tx,
+      );
+
+      await this.notifications.notifyAllOwners(
+        {
+          category: NotificationCategory.PAYOUT,
+          severity: NotificationSeverity.SUCCESS,
+          title: `Transfert payé — ${transfer.reference}`,
+          message: `${paidFormatted} remis via ${lockedAccount.paymentMethod.name} par ${actor.firstName} ${actor.lastName}.`,
+          targetUrl: '/owner/transfers',
+        },
+        tx,
+      );
+
+      await this.audit.log(
+        {
+          actorId: actor.id,
+          actorRole: actor.role,
+          action: 'TRANSFER_PAID',
+          entityType: 'Payout',
+          entityId: payout.id,
+          afterJson: {
+            transferId: transfer.id,
+            payoutRef,
+            amountMinor: snapshot.netPayoutDestMinor,
+            paymentMethodId: dto.paymentMethodId,
+            isSwitchedMethod,
+          },
+        },
+        tx,
+      );
+
+      if (idempotencyKey) {
+        await tx.idempotencyKey.create({
+          data: {
+            key: idempotencyKey,
+            actorId: actor.id,
+            endpoint: `POST /transfers/${transferId}/payout`,
+            requestHash: payoutRef,
+            responseCode: 201,
+            responseBody: JSON.parse(
+              JSON.stringify(payout, (_k, v) =>
+                typeof v === 'bigint' ? v.toString() : v,
+              ),
+            ),
+            expiresAt: new Date(Date.now() + 24 * 3600 * 1000),
+          },
+        });
+      }
+
+      return payout;
+    });
+  }
+
+  // ---------------- GENERATION DE RECU PDF (Section 13) ----------------
+  async generateReceiptPdf(
+    transferId: string,
+    user: AuthenticatedUser,
+  ): Promise<Buffer> {
+    const transfer = await this.getTransferById(transferId, user);
+    const snap = transfer.financialSnapshot;
+    if (!snap) throw new BadRequestException('Instantané financier absent');
+
+    const [originCur, destCur] = await Promise.all([
+      this.prisma.currency.findUniqueOrThrow({ where: { code: snap.originCurrencyCode } }),
+      this.prisma.currency.findUniqueOrThrow({ where: { code: snap.destinationCurrencyCode } }),
+    ]);
+
+    return new Promise<Buffer>((resolve, reject) => {
+      const doc = new PDFDocument({ size: 'A4', margin: 48 });
+      const chunks: Buffer[] = [];
+      doc.on('data', (chunk: Buffer) => chunks.push(chunk));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', reject);
+
+      const isPaid = transfer.status === TransferStatus.PAID && transfer.payout;
+
+      // En-tete UniTransfer
+      doc.rect(0, 0, doc.page.width, 82).fill('#0A2558');
+      doc
+        .fillColor('#FFFFFF')
+        .fontSize(20)
+        .text('UniTransfer', 48, 24)
+        .fontSize(10)
+        .text('Plateforme Internationale de Transferts d’Argent', 48, 48);
+
+      doc
+        .fontSize(13)
+        .text(
+          isPaid ? 'REÇU DE PAIEMENT' : 'REÇU DE CRÉATION DE TRANSFERT',
+          320,
+          30,
+          { align: 'right', width: 225 },
+        );
+
+      doc.fillColor('#111827').moveDown(4);
+      doc.fontSize(11).text(`Référence transfert : ${transfer.reference}`);
+      doc.text(`Date d'émission : ${transfer.createdAt.toISOString()}`);
+      doc.text(`Statut actuel : ${transfer.status}`);
+      doc.text(`Corridor : ${transfer.corridor.name}`);
+      doc.text(
+        `Agence d'origine : ${transfer.originAgency.name} (${transfer.originOperator.firstName} ${transfer.originOperator.lastName})`,
+      );
+      doc.moveDown();
+
+      doc.fontSize(12).fillColor('#0A2558').text('Expéditeur & Bénéficiaire');
+      doc.fillColor('#111827').fontSize(10);
+      doc.text(
+        `Expéditeur : ${transfer.sender.firstName} ${transfer.sender.lastName} — ${transfer.sender.phone}`,
+      );
+      doc.text(
+        `Bénéficiaire : ${transfer.beneficiary.firstName} ${transfer.beneficiary.lastName} — ${transfer.beneficiary.phone}`,
+      );
+      doc.moveDown();
+
+      doc.fontSize(12).fillColor('#0A2558').text('Détail Financier (Instantané Figé)');
+      doc.fillColor('#111827').fontSize(10);
+      doc.text(
+        `Montant principal : ${formatMoneyDisplay(snap.principalOriginMinor, originCur.decimals, originCur.symbol)}`,
+      );
+      doc.text(
+        `Frais facturés : ${formatMoneyDisplay(snap.feeOriginMinor, originCur.decimals, originCur.symbol)}`,
+      );
+      doc.text(
+        `Total payé par l'expéditeur : ${formatMoneyDisplay(snap.totalPaidOriginMinor, originCur.decimals, originCur.symbol)}`,
+      );
+      doc.text(`Moyen de collecte origine : ${transfer.originPaymentMethod.name}`);
+      doc.text(`Taux appliqué : 1 ${originCur.code} = ${snap.exchangeRate.toString()} ${destCur.code}`);
+      doc
+        .fontSize(12)
+        .text(
+          `Montant net à recevoir : ${formatMoneyDisplay(snap.netPayoutDestMinor, destCur.decimals, destCur.symbol)}`,
+        );
+
+      if (isPaid && transfer.payout) {
+        doc.moveDown();
+        doc.fontSize(12).fillColor('#059669').text('Confirmation de Paiement');
+        doc.fillColor('#111827').fontSize(10);
+        doc.text(`Référence paiement : ${transfer.payout.reference}`);
+        doc.text(`Date de remise : ${transfer.payout.paidAt.toISOString()}`);
+        doc.text(`Moyen utilisé : ${transfer.payout.paymentMethod.name}`);
+        doc.text(
+          `Agence payeuse : ${transfer.payout.agency.name} (${transfer.payout.operator.firstName} ${transfer.payout.operator.lastName})`,
+        );
+      } else {
+        doc.moveDown(2);
+        doc
+          .fontSize(9)
+          .fillColor('#B45309')
+          .text(
+            'MENTION OBLIGATOIRE : Ce reçu de création atteste l’enregistrement du transfert à l’origine et ne constitue en aucun cas une preuve de paiement au bénéficiaire.',
+          );
+      }
+
+      doc.end();
+    });
+  }
+}

@@ -1,0 +1,417 @@
+'use client';
+
+import React, { useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { ArrowLeftRight, Scale, Wallet } from 'lucide-react';
+import { formatMoneyDisplay, majorToMinor } from '@unitransfer/shared';
+import { AppShell } from '@/components/AppShell';
+import { useAuth } from '@/components/providers';
+import { ApiError, apiFetch } from '@/lib/api';
+
+interface CashAccount {
+  id: string;
+  currencyCode: string;
+  calculatedBalanceMinor: string;
+  reservedBalanceMinor: string;
+  availableBalanceMinor: string;
+  currency: { symbol: string; decimals: number };
+  paymentMethod: { id: string; name: string };
+}
+
+interface PeerOp {
+  id: string;
+  firstName: string;
+  lastName: string;
+  agency?: { name: string } | null;
+}
+
+interface LiquidityReq {
+  id: string;
+  reference: string;
+  requesterOperatorId: string;
+  targetOperatorId: string;
+  requestedAmountMinor: string;
+  proposedAmountMinor?: string | null;
+  agreedAmountMinor?: string | null;
+  currencyCode: string;
+  status: string;
+  reason: string;
+  requesterOperator: { firstName: string; lastName: string };
+  targetOperator: { firstName: string; lastName: string };
+  paymentMethod: { name: string; currency: { symbol: string; decimals: number } };
+}
+
+export default function OperatorCashboxPage() {
+  const { user } = useAuth();
+  const qc = useQueryClient();
+
+  const [targetOpId, setTargetOpId] = useState('');
+  const [liqMethodId, setLiqMethodId] = useState('');
+  const [liqAmount, setLiqAmount] = useState('');
+  const [liqReason, setLiqReason] = useState('');
+
+  const [recAccountId, setRecAccountId] = useState('');
+  const [recDeclared, setRecDeclared] = useState('');
+  const [recNote, setRecNote] = useState('');
+
+  const { data: accounts = [] } = useQuery({
+    queryKey: ['operator-cashbox-accounts'],
+    queryFn: () => apiFetch<CashAccount[]>('/cashbox/accounts'),
+  });
+
+  const { data: peers = [] } = useQuery({
+    queryKey: ['operator-peers'],
+    queryFn: () => apiFetch<PeerOp[]>('/operators/peers'),
+  });
+
+  const { data: requests = [] } = useQuery({
+    queryKey: ['liquidity-requests'],
+    queryFn: () => apiFetch<LiquidityReq[]>('/liquidity/requests'),
+  });
+
+  const refreshAll = () => {
+    void qc.invalidateQueries({ queryKey: ['operator-cashbox-accounts'] });
+    void qc.invalidateQueries({ queryKey: ['liquidity-requests'] });
+    void qc.invalidateQueries({ queryKey: ['operator-home-summary'] });
+  };
+
+  const requestMutation = useMutation({
+    mutationFn: () => {
+      const acc = accounts.find((a) => a.paymentMethod.id === liqMethodId);
+      const minor = majorToMinor(liqAmount, acc?.currency.decimals ?? 0).toString();
+      return apiFetch('/liquidity/requests', {
+        method: 'POST',
+        body: JSON.stringify({
+          targetOperatorId: targetOpId,
+          paymentMethodId: liqMethodId,
+          requestedAmountMinor: minor,
+          reason: liqReason,
+        }),
+      });
+    },
+    onSuccess: () => {
+      setLiqAmount('');
+      setLiqReason('');
+      refreshAll();
+    },
+  });
+
+  const respondMutation = useMutation({
+    mutationFn: (payload: {
+      id: string;
+      decision: 'ACCEPT_FULL' | 'REJECT' | 'ACCEPT_PROPOSAL';
+    }) =>
+      apiFetch(`/liquidity/requests/${payload.id}/respond`, {
+        method: 'POST',
+        body: JSON.stringify({ decision: payload.decision }),
+      }),
+    onSuccess: refreshAll,
+  });
+
+  const handoverMutation = useMutation({
+    mutationFn: (id: string) =>
+      apiFetch(`/liquidity/requests/${id}/declare-handover`, {
+        method: 'POST',
+        body: JSON.stringify({ proofReference: `REF-${Date.now()}` }),
+      }),
+    onSuccess: refreshAll,
+  });
+
+  const confirmMutation = useMutation({
+    mutationFn: (id: string) =>
+      apiFetch(`/liquidity/requests/${id}/confirm-receipt`, { method: 'POST' }),
+    onSuccess: refreshAll,
+  });
+
+  const reconMutation = useMutation({
+    mutationFn: () => {
+      const acc = accounts.find((a) => a.id === recAccountId);
+      if (!acc) throw new Error('Compte requis');
+      return apiFetch('/cashbox/reconciliations', {
+        method: 'POST',
+        body: JSON.stringify({
+          liquidityAccountId: acc.id,
+          declaredMinor: majorToMinor(recDeclared, acc.currency.decimals).toString(),
+          note: recNote,
+        }),
+      });
+    },
+    onSuccess: () => {
+      setRecDeclared('');
+      setRecNote('');
+      refreshAll();
+    },
+  });
+
+  return (
+    <AppShell requiredRole="OPERATOR" title="Ma caisse & Liquidités" showBackToHome>
+      <div className="space-y-6">
+        {/* Comptes de liquidites strictement separes (Section 9.1) */}
+        <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {accounts.map((acc) => (
+            <div
+              key={acc.id}
+              className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs space-y-2"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-bold text-[#0a2558]">
+                  {acc.paymentMethod.name}
+                </span>
+                <Wallet className="h-4 w-4 text-blue-600" />
+              </div>
+              <div className="text-xl font-extrabold text-slate-900">
+                {formatMoneyDisplay(
+                  acc.availableBalanceMinor,
+                  acc.currency.decimals,
+                  acc.currency.symbol,
+                )}
+              </div>
+              <div className="text-[11px] text-slate-500 space-y-0.5">
+                <div>
+                  Calculé :{' '}
+                  {formatMoneyDisplay(
+                    acc.calculatedBalanceMinor,
+                    acc.currency.decimals,
+                    acc.currency.symbol,
+                  )}
+                </div>
+                <div>
+                  Réservé :{' '}
+                  <span className="font-semibold text-amber-700">
+                    {formatMoneyDisplay(
+                      acc.reservedBalanceMinor,
+                      acc.currency.decimals,
+                      acc.currency.symbol,
+                    )}
+                  </span>
+                </div>
+              </div>
+            </div>
+          ))}
+        </section>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          {/* Demander des fonds a un collegue du meme pays (Section 10) */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              requestMutation.mutate();
+            }}
+            className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3.5"
+          >
+            <div className="flex items-center gap-2 font-bold text-[#0a2558]">
+              <ArrowLeftRight className="h-5 w-5 text-[#1d64f2]" />
+              Demander des liquidités (même pays, même moyen)
+            </div>
+
+            {requestMutation.error && (
+              <div className="p-2.5 rounded-xl bg-red-50 text-xs text-red-700">
+                {(requestMutation.error as ApiError).message}
+              </div>
+            )}
+
+            <select
+              required
+              value={targetOpId}
+              onChange={(e) => setTargetOpId(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            >
+              <option value="">Sélectionner un opérateur du même pays...</option>
+              {peers.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.firstName} {p.lastName}
+                  {p.agency ? ` (${p.agency.name})` : ''}
+                </option>
+              ))}
+            </select>
+
+            <div className="grid grid-cols-2 gap-3">
+              <select
+                required
+                value={liqMethodId}
+                onChange={(e) => setLiqMethodId(e.target.value)}
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              >
+                <option value="">Moyen...</option>
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.paymentMethod.id}>
+                    {a.paymentMethod.name} ({a.currencyCode})
+                  </option>
+                ))}
+              </select>
+              <input
+                required
+                placeholder="Montant souhaité"
+                value={liqAmount}
+                onChange={(e) => setLiqAmount(e.target.value)}
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+
+            <input
+              required
+              placeholder="Motif de la demande *"
+              value={liqReason}
+              onChange={(e) => setLiqReason(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+
+            <button
+              type="submit"
+              disabled={requestMutation.isPending || peers.length === 0}
+              className="w-full py-2.5 rounded-xl bg-[#0a2558] text-white text-sm font-bold disabled:opacity-50 cursor-pointer"
+            >
+              Envoyer la demande de liquidités
+            </button>
+            {peers.length === 0 && (
+              <p className="text-[11px] text-slate-500">
+                Aucun autre opérateur actif dans votre pays pour le moment.
+              </p>
+            )}
+          </form>
+
+          {/* Rapprochement & Declaration d'ecart (Section 9.7) */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              reconMutation.mutate();
+            }}
+            className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3.5"
+          >
+            <div className="flex items-center gap-2 font-bold text-[#0a2558]">
+              <Scale className="h-5 w-5 text-amber-600" />
+              Rapprochement & Déclaration d&apos;écart
+            </div>
+
+            {reconMutation.isSuccess && (
+              <div className="p-2.5 rounded-xl bg-emerald-50 text-xs text-emerald-800">
+                Déclaration enregistrée et auditée (aucune modification silencieuse du solde calculé).
+              </div>
+            )}
+
+            <select
+              required
+              value={recAccountId}
+              onChange={(e) => setRecAccountId(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            >
+              <option value="">Compte à rapprocher...</option>
+              {accounts.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.paymentMethod.name} ({a.currencyCode})
+                </option>
+              ))}
+            </select>
+
+            <input
+              required
+              placeholder="Montant physique / constaté"
+              value={recDeclared}
+              onChange={(e) => setRecDeclared(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+
+            <input
+              required
+              placeholder="Observation / justification d'écart *"
+              value={recNote}
+              onChange={(e) => setRecNote(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+
+            <button
+              type="submit"
+              disabled={reconMutation.isPending}
+              className="w-full py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-sm font-bold disabled:opacity-50 cursor-pointer"
+            >
+              Déclarer le rapprochement
+            </button>
+          </form>
+        </div>
+
+        {/* Suivi des demandes de liquidites */}
+        <section className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+          <h2 className="text-base font-bold text-[#0a2558]">
+            Demandes et transferts de liquidités internes
+          </h2>
+          {requests.length === 0 ? (
+            <p className="text-xs text-slate-500">Aucune demande de liquidité en cours.</p>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {requests.map((r) => {
+                const isTarget = r.targetOperatorId === user?.id;
+                const isRequester = r.requesterOperatorId === user?.id;
+                return (
+                  <div
+                    key={r.id}
+                    className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="text-xs space-y-0.5">
+                      <div className="font-mono font-bold text-[#0a2558]">
+                        {r.reference} — {r.paymentMethod.name}
+                      </div>
+                      <div>
+                        {r.requesterOperator.firstName} ← {r.targetOperator.firstName} •{' '}
+                        <strong>
+                          {formatMoneyDisplay(
+                            r.agreedAmountMinor ?? r.requestedAmountMinor,
+                            r.paymentMethod.currency.decimals,
+                            r.paymentMethod.currency.symbol,
+                          )}
+                        </strong>
+                      </div>
+                      <div className="text-slate-500">Statut : {r.status}</div>
+                    </div>
+
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {isTarget && r.status === 'SENT' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              respondMutation.mutate({ id: r.id, decision: 'ACCEPT_FULL' })
+                            }
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold cursor-pointer"
+                          >
+                            Accepter & Réserver
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              respondMutation.mutate({ id: r.id, decision: 'REJECT' })
+                            }
+                            className="px-3 py-1.5 rounded-lg bg-red-100 text-red-700 text-xs font-bold cursor-pointer"
+                          >
+                            Refuser
+                          </button>
+                        </>
+                      )}
+                      {isTarget && r.status === 'ACCEPTED_RESERVED' && (
+                        <button
+                          type="button"
+                          onClick={() => handoverMutation.mutate(r.id)}
+                          className="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-bold cursor-pointer"
+                        >
+                          Déclarer la remise
+                        </button>
+                      )}
+                      {isRequester && r.status === 'HANDOVER_DECLARED' && (
+                        <button
+                          type="button"
+                          onClick={() => confirmMutation.mutate(r.id)}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold cursor-pointer"
+                        >
+                          Confirmer réception réelle
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+    </AppShell>
+  );
+}

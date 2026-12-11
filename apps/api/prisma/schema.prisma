@@ -1,0 +1,920 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// ENUMS METIER NORMALISES (Cahier des charges v2.0 - Section 14)
+// ============================================================================
+
+enum UserRole {
+  OWNER
+  OPERATOR
+}
+
+enum AccountStatus {
+  ACTIVE
+  SUSPENDED
+  BLOCKED
+  INACTIVE
+}
+
+enum PaymentMethodCategory {
+  CASH
+  MOBILE_MONEY
+  BANK
+  OTHER
+}
+
+enum CorridorStatus {
+  ACTIVE
+  SUSPENDED
+  CLOSED
+}
+
+enum WithdrawalMode {
+  DIRECT
+  TICKET
+}
+
+enum TransferStatus {
+  DRAFT
+  FUNDS_RECEIVED_ORIGIN
+  PENDING_DESTINATION_SETTLEMENT
+  AVAILABLE_FOR_PAYOUT
+  TICKET_ISSUED
+  TICKET_VALIDATED
+  PAYOUT_IN_PROGRESS
+  PAID
+  UNDER_REVIEW
+  CANCELLED
+  EXPIRED
+}
+
+enum TicketStatus {
+  CREATED
+  VALID
+  PRESENTED_VALIDATED
+  CONSUMED
+  EXPIRED
+  CANCELLED
+  BLOCKED
+}
+
+enum CashMovementType {
+  OPENING_DECLARATION
+  DEPOSIT_SUPPLY
+  TRANSFER_ORIGIN_IN
+  TRANSFER_PAYOUT_OUT
+  INTERNAL_LIQUIDITY_OUT
+  INTERNAL_LIQUIDITY_IN
+  OWNER_REMITTANCE
+  PARTNER_RETURN
+  AUTHORIZED_EXPENSE
+  ADJUSTMENT_CORRECTION
+}
+
+enum ReservationStatus {
+  ACTIVE
+  RELEASED
+  CONSUMED
+}
+
+enum DeclarationType {
+  OPENING
+  RECONCILIATION
+}
+
+enum DeclarationStatus {
+  PENDING_REVIEW
+  VERIFIED
+  DISCREPANCY_FLAGGED
+  RESOLVED
+}
+
+enum LiquidityRequestStatus {
+  DRAFT
+  SENT
+  PARTIAL_PROPOSED
+  ACCEPTED_RESERVED
+  REJECTED
+  HANDOVER_DECLARED
+  RECEIPT_CONFIRMED
+  FINALIZED
+  DISPUTED
+  CANCELLED
+  EXPIRED
+}
+
+enum DisputeStatus {
+  OPEN
+  UNDER_INVESTIGATION
+  RESOLVED_CONFIRMED
+  RESOLVED_CORRECTED
+  RESOLVED_CANCELLED
+}
+
+enum ReceiptDocumentType {
+  TRANSFER_CREATION
+  TRANSFER_PAYOUT
+  WITHDRAWAL_TICKET
+  CASH_MOVEMENT
+}
+
+enum NotificationCategory {
+  TRANSFER
+  PAYOUT
+  TICKET
+  CASHBOX_DEPOSIT
+  LIQUIDITY_REQUEST
+  ALERT_ANOMALY
+  SECURITY
+  ADMIN_MESSAGE
+}
+
+enum NotificationSeverity {
+  INFO
+  WARNING
+  SUCCESS
+  CRITICAL
+}
+
+enum NotificationChannel {
+  IN_APP
+  SMS
+  EMAIL
+  PUSH
+}
+
+enum DeliveryStatus {
+  PENDING
+  SENT
+  FAILED
+  SKIPPED
+}
+
+// ============================================================================
+// 1. IDENTITE, RBAC, SESSIONS & SECURITE
+// ============================================================================
+
+model User {
+  id                     String        @id @default(uuid())
+  operatorCode           String?       @unique
+  email                  String        @unique
+  passwordHash           String
+  firstName              String
+  lastName               String
+  phone                  String?
+  role                   UserRole
+  status                 AccountStatus @default(ACTIVE)
+  countryId              String?
+  agencyId               String?
+  mfaEnabled             Boolean       @default(false)
+  mfaSecretEncrypted     String?
+  liquidityBlocked       Boolean       @default(false)
+  liquidityBlockReason   String?
+  liquidityBlockedAt     DateTime?
+  liquidityBlockedById   String?
+  lastLoginAt            DateTime?
+  failedLoginAttempts    Int           @default(0)
+  lockedUntil            DateTime?
+  createdAt              DateTime      @default(now())
+  updatedAt              DateTime      @updatedAt
+
+  country                Country?      @relation(fields: [countryId], references: [id])
+  agency                 Agency?       @relation(fields: [agencyId], references: [id])
+  sessions               UserSession[]
+  permissionOverrides    UserPermissionOverride[]
+  operatorPaymentMethods OperatorPaymentMethod[]
+  liquidityAccounts      LiquidityAccount[]
+  originTransfers        Transfer[]    @relation("OriginOperatorTransfers")
+  payouts                Payout[]
+  issuedTickets          WithdrawalTicket[] @relation("IssuedTickets")
+  validatedTickets       WithdrawalTicket[] @relation("ValidatedTickets")
+  requestedLiquidities   LiquidityRequest[] @relation("RequesterOperator")
+  receivedLiquidities    LiquidityRequest[] @relation("TargetOperator")
+  notifications          Notification[]
+  auditLogs              AuditLog[]
+  securityEvents         SecurityEvent[]
+
+  @@index([role, status])
+  @@index([countryId, agencyId])
+}
+
+model Permission {
+  id          String   @id @default(uuid())
+  code        String   @unique
+  description String
+  createdAt   DateTime @default(now())
+
+  overrides   UserPermissionOverride[]
+}
+
+model UserPermissionOverride {
+  id           String     @id @default(uuid())
+  userId       String
+  permissionId String
+  granted      Boolean
+  createdAt    DateTime   @default(now())
+
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, permissionId])
+}
+
+model UserSession {
+  id               String    @id @default(uuid())
+  userId           String
+  refreshTokenHash String    @unique
+  ipAddress        String?
+  userAgent        String?
+  deviceLabel      String?
+  lastActivityAt   DateTime  @default(now())
+  expiresAt        DateTime
+  revokedAt        DateTime?
+  createdAt        DateTime  @default(now())
+
+  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+}
+
+model SecurityEvent {
+  id        String   @id @default(uuid())
+  userId    String?
+  eventType String
+  ipAddress String?
+  userAgent String?
+  details   Json?
+  createdAt DateTime @default(now())
+
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+  @@index([eventType, createdAt])
+}
+
+// ============================================================================
+// 2. ORGANISATION GEOGRAPHIQUE & CONFIGURATION DYNAMIQUE
+// ============================================================================
+
+model Country {
+  id               String   @id @default(uuid())
+  code             String   @unique // ISO-2 ex: ML, SN, FR, CI
+  name             String
+  dialCode         String   // ex: +223
+  timezone         String   // ex: Africa/Bamako
+  defaultLocale    String   @default("fr-FR")
+  isActive         Boolean  @default(true)
+  operationalRules Json?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  currencies       CountryCurrency[]
+  agencies         Agency[]
+  paymentMethods   PaymentMethod[]
+  users            User[]
+  originCorridors  Corridor[] @relation("OriginCountryCorridors")
+  destCorridors    Corridor[] @relation("DestCountryCorridors")
+  liquidityAccounts LiquidityAccount[]
+  liquidityRequests LiquidityRequest[]
+}
+
+model Currency {
+  code      String   @id // ISO-3 ex: XOF, EUR, USD
+  name      String
+  symbol    String   // ex: FCFA, €
+  decimals  Int      @default(0)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  countries         CountryCurrency[]
+  paymentMethods    PaymentMethod[]
+  liquidityAccounts LiquidityAccount[]
+}
+
+model CountryCurrency {
+  countryId    String
+  currencyCode String
+  isDefault    Boolean  @default(false)
+
+  country      Country  @relation(fields: [countryId], references: [id], onDelete: Cascade)
+  currency     Currency @relation(fields: [currencyCode], references: [code], onDelete: Restrict)
+
+  @@id([countryId, currencyCode])
+}
+
+model Agency {
+  id        String   @id @default(uuid())
+  code      String   @unique
+  name      String
+  countryId String
+  city      String
+  address   String?
+  phone     String?
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  country           Country               @relation(fields: [countryId], references: [id])
+  users             User[]
+  paymentMethods    AgencyPaymentMethod[]
+  liquidityAccounts LiquidityAccount[]
+  originTransfers   Transfer[]            @relation("OriginAgencyTransfers")
+  payouts           Payout[]
+
+  @@index([countryId, isActive])
+}
+
+model PaymentMethod {
+  id                   String                @id @default(uuid())
+  code                 String                @unique
+  name                 String
+  category             PaymentMethodCategory
+  countryId            String
+  currencyCode         String
+  providerName         String?
+  configEncryptedJson  String?
+  isActive             Boolean               @default(true)
+  alwaysRequireProof   Boolean               @default(false)
+  proofThresholdMinor  BigInt                @default(0)
+  maxOperationMinor    BigInt?
+  createdAt            DateTime              @default(now())
+  updatedAt            DateTime              @updatedAt
+
+  country              Country               @relation(fields: [countryId], references: [id])
+  currency             Currency              @relation(fields: [currencyCode], references: [code])
+  agencyAssignments    AgencyPaymentMethod[]
+  operatorAssignments  OperatorPaymentMethod[]
+  liquidityAccounts    LiquidityAccount[]
+  originTransfers      Transfer[]            @relation("OriginPaymentMethod")
+  plannedDestTransfers Transfer[]            @relation("PlannedDestPaymentMethod")
+  payouts              Payout[]
+  liquidityRequests    LiquidityRequest[]
+
+  @@index([countryId, currencyCode, isActive])
+}
+
+model AgencyPaymentMethod {
+  agencyId        String
+  paymentMethodId String
+  isActive        Boolean       @default(true)
+  createdAt       DateTime      @default(now())
+
+  agency          Agency        @relation(fields: [agencyId], references: [id], onDelete: Cascade)
+  paymentMethod   PaymentMethod @relation(fields: [paymentMethodId], references: [id], onDelete: Restrict)
+
+  @@id([agencyId, paymentMethodId])
+}
+
+model OperatorPaymentMethod {
+  userId          String
+  paymentMethodId String
+  isActive        Boolean       @default(true)
+  createdAt       DateTime      @default(now())
+
+  user            User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  paymentMethod   PaymentMethod @relation(fields: [paymentMethodId], references: [id], onDelete: Restrict)
+
+  @@id([userId, paymentMethodId])
+}
+
+model Corridor {
+  id                           String           @id @default(uuid())
+  name                         String
+  originCountryId              String
+  destinationCountryId         String
+  originCurrencyCode           String
+  destinationCurrencyCode      String
+  status                       CorridorStatus   @default(ACTIVE)
+  allowedWithdrawalModes       WithdrawalMode[] @default([DIRECT, TICKET])
+  autoAvailableOnOriginReceipt Boolean          @default(true)
+  allowDestinationMethodSwitch Boolean          @default(true)
+  ticketValidityMinutes        Int              @default(1440)
+  minAmountOriginMinor         BigInt           @default(1)
+  maxAmountOriginMinor         BigInt
+  kycRequirementsJson          Json?
+  createdAt                    DateTime         @default(now())
+  updatedAt                    DateTime         @updatedAt
+
+  originCountry                Country          @relation("OriginCountryCorridors", fields: [originCountryId], references: [id])
+  destinationCountry           Country          @relation("DestCountryCorridors", fields: [destinationCountryId], references: [id])
+  exchangeRates                ExchangeRate[]
+  feeRules                     FeeCommissionRule[]
+  transfers                    Transfer[]
+
+  @@unique([originCountryId, destinationCountryId, originCurrencyCode, destinationCurrencyCode])
+  @@index([status])
+}
+
+model ExchangeRate {
+  id            String    @id @default(uuid())
+  corridorId    String
+  rate          Decimal   @db.Decimal(18, 8)
+  effectiveFrom DateTime  @default(now())
+  effectiveTo   DateTime?
+  isActive      Boolean   @default(true)
+  createdById   String?
+  createdAt     DateTime  @default(now())
+
+  corridor      Corridor  @relation(fields: [corridorId], references: [id], onDelete: Cascade)
+
+  @@index([corridorId, isActive, effectiveFrom])
+}
+
+model FeeCommissionRule {
+  id                         String    @id @default(uuid())
+  corridorId                 String
+  feeFixedOriginMinor        BigInt    @default(0)
+  feePercentBps              Int       @default(0) // 100 bps = 1%
+  commissionFixedOriginMinor BigInt    @default(0)
+  commissionPercentBps       Int       @default(0)
+  effectiveFrom              DateTime  @default(now())
+  effectiveTo                DateTime?
+  isActive                   Boolean   @default(true)
+  createdById                String?
+  createdAt                  DateTime  @default(now())
+
+  corridor                   Corridor  @relation(fields: [corridorId], references: [id], onDelete: Cascade)
+
+  @@index([corridorId, isActive, effectiveFrom])
+}
+
+model OperationalLimit {
+  id                           String   @id @default(uuid())
+  countryId                    String?
+  currencyCode                 String?
+  paymentMethodId              String?
+  agencyId                     String?
+  operatorId                   String?
+  maxPerLiquidityTransferMinor BigInt?
+  maxLiquidityTransfersPerDay  Int?
+  maxLiquidityBalanceMinor     BigInt?
+  confirmationDelayMinutes     Int      @default(120)
+  isActive                     Boolean  @default(true)
+  createdAt                    DateTime @default(now())
+  updatedAt                    DateTime @updatedAt
+
+  @@index([countryId, agencyId, operatorId, isActive])
+}
+
+// ============================================================================
+// 3. TRANSFERTS INTERNATIONAUX, TICKETS & PAIEMENTS
+// ============================================================================
+
+model CustomerParty {
+  id         String   @id @default(uuid())
+  firstName  String
+  lastName   String
+  phone      String
+  countryId  String
+  idType     String?
+  idNumber   String?
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  sentTransfers     Transfer[] @relation("SenderParty")
+  receivedTransfers Transfer[] @relation("BeneficiaryParty")
+
+  @@index([phone])
+  @@index([lastName, firstName])
+}
+
+model Transfer {
+  id                         String         @id @default(uuid())
+  reference                  String         @unique
+  corridorId                 String
+  originCountryId            String
+  destinationCountryId       String
+  originAgencyId             String
+  originOperatorId           String
+  senderId                   String
+  beneficiaryId              String
+  originPaymentMethodId      String
+  plannedDestPaymentMethodId String?
+  withdrawalMode             WithdrawalMode @default(DIRECT)
+  status                     TransferStatus @default(FUNDS_RECEIVED_ORIGIN)
+  originReceivedAt           DateTime       @default(now())
+  availableAt                DateTime?
+  paidAt                     DateTime?
+  expiresAt                  DateTime?
+  notes                      String?
+  createdAt                  DateTime       @default(now())
+  updatedAt                  DateTime       @updatedAt
+
+  corridor                   Corridor       @relation(fields: [corridorId], references: [id])
+  originAgency               Agency         @relation("OriginAgencyTransfers", fields: [originAgencyId], references: [id])
+  originOperator             User           @relation("OriginOperatorTransfers", fields: [originOperatorId], references: [id])
+  sender                     CustomerParty  @relation("SenderParty", fields: [senderId], references: [id])
+  beneficiary                CustomerParty  @relation("BeneficiaryParty", fields: [beneficiaryId], references: [id])
+  originPaymentMethod        PaymentMethod  @relation("OriginPaymentMethod", fields: [originPaymentMethodId], references: [id])
+  plannedDestPaymentMethod   PaymentMethod? @relation("PlannedDestPaymentMethod", fields: [plannedDestPaymentMethodId], references: [id])
+
+  financialSnapshot          TransferFinancialSnapshot?
+  events                     TransferEvent[]
+  tickets                    WithdrawalTicket[]
+  payout                     Payout?
+  paymentMethodChanges       PaymentMethodChangeLog[]
+  receipts                   ReceiptDocument[]
+
+  @@index([status, destinationCountryId])
+  @@index([originOperatorId, createdAt])
+  @@index([corridorId, createdAt])
+}
+
+model TransferFinancialSnapshot {
+  id                      String   @id @default(uuid())
+  transferId              String   @unique
+  originCurrencyCode      String
+  destinationCurrencyCode String
+  originDecimals          Int
+  destinationDecimals     Int
+  principalOriginMinor    BigInt
+  feeOriginMinor          BigInt
+  totalPaidOriginMinor    BigInt
+  commissionOriginMinor   BigInt
+  exchangeRate            Decimal  @db.Decimal(18, 8)
+  grossDestinationMinor   BigInt
+  netPayoutDestMinor      BigInt
+  exchangeRateId          String?
+  feeRuleId               String?
+  createdAt               DateTime @default(now())
+
+  transfer                Transfer @relation(fields: [transferId], references: [id], onDelete: Restrict)
+}
+
+model TransferEvent {
+  id         String          @id @default(uuid())
+  transferId String
+  fromStatus TransferStatus?
+  toStatus   TransferStatus
+  actorId    String?
+  reason     String?
+  metadata   Json?
+  createdAt  DateTime        @default(now())
+
+  transfer   Transfer        @relation(fields: [transferId], references: [id], onDelete: Restrict)
+
+  @@index([transferId, createdAt])
+}
+
+model WithdrawalTicket {
+  id                  String       @id @default(uuid())
+  code                String       @unique
+  transferId          String
+  issuerOperatorId    String
+  issuerAgencyId      String
+  validatorOperatorId String?
+  validatorAgencyId   String?
+  validatedAt         DateTime?
+  expiresAt           DateTime
+  status              TicketStatus @default(VALID)
+  qrPayload           String
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
+
+  transfer            Transfer     @relation(fields: [transferId], references: [id], onDelete: Restrict)
+  issuerOperator      User         @relation("IssuedTickets", fields: [issuerOperatorId], references: [id])
+  validatorOperator   User?        @relation("ValidatedTickets", fields: [validatorOperatorId], references: [id])
+  payout              Payout?
+
+  @@index([transferId, status])
+  @@index([expiresAt, status])
+}
+
+model Payout {
+  id                    String            @id @default(uuid())
+  reference             String            @unique
+  transferId            String            @unique // INVARIANT ANTI-DOUBLE PAIEMENT
+  ticketId              String?           @unique
+  operatorId            String
+  agencyId              String
+  paymentMethodId       String
+  currencyCode          String
+  amountMinor           BigInt
+  beneficiaryIdVerified Boolean           @default(true)
+  beneficiaryIdType     String?
+  beneficiaryIdNumber   String?
+  proofReference        String?
+  proofAttachmentId     String?
+  paidAt                DateTime          @default(now())
+  createdAt             DateTime          @default(now())
+
+  transfer              Transfer          @relation(fields: [transferId], references: [id], onDelete: Restrict)
+  ticket                WithdrawalTicket? @relation(fields: [ticketId], references: [id], onDelete: Restrict)
+  operator              User              @relation(fields: [operatorId], references: [id])
+  agency                Agency            @relation(fields: [agencyId], references: [id])
+  paymentMethod         PaymentMethod     @relation(fields: [paymentMethodId], references: [id])
+  proofAttachment       Attachment?       @relation(fields: [proofAttachmentId], references: [id])
+
+  @@index([operatorId, paidAt])
+  @@index([agencyId, paidAt])
+}
+
+model PaymentMethodChangeLog {
+  id                 String   @id @default(uuid())
+  transferId         String
+  oldPaymentMethodId String?
+  newPaymentMethodId String
+  reason             String
+  beneficiaryConsent Boolean  @default(true)
+  additionalFeeMinor BigInt   @default(0)
+  operatorId         String
+  createdAt          DateTime @default(now())
+
+  transfer           Transfer @relation(fields: [transferId], references: [id], onDelete: Restrict)
+
+  @@index([transferId])
+}
+
+// ============================================================================
+// 4. CAISSES, LIQUIDITES, RESERVATIONS & TRANSFERTS INTERNES
+// ============================================================================
+
+model LiquidityAccount {
+  id                     String   @id @default(uuid())
+  countryId              String
+  agencyId               String
+  operatorId             String
+  currencyCode           String
+  paymentMethodId        String
+  calculatedBalanceMinor BigInt   @default(0)
+  reservedBalanceMinor   BigInt   @default(0)
+  verifiedBalanceMinor   BigInt?
+  lowBalanceAlertMinor   BigInt   @default(0)
+  isActive               Boolean  @default(true)
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  country                Country              @relation(fields: [countryId], references: [id])
+  agency                 Agency               @relation(fields: [agencyId], references: [id])
+  operator               User                 @relation(fields: [operatorId], references: [id])
+  currency               Currency             @relation(fields: [currencyCode], references: [code])
+  paymentMethod          PaymentMethod        @relation(fields: [paymentMethodId], references: [id])
+  movements              CashMovement[]
+  reservations           FundReservation[]
+  declarations           BalanceDeclaration[]
+
+  @@unique([countryId, agencyId, operatorId, currencyCode, paymentMethodId])
+  @@index([operatorId, isActive])
+  @@index([countryId, currencyCode])
+}
+
+model CashMovement {
+  id                 String           @id @default(uuid())
+  reference          String           @unique
+  liquidityAccountId String
+  type               CashMovementType
+  amountDeltaMinor   BigInt           // Positif = entree, Negatif = sortie
+  balanceAfterMinor  BigInt
+  transactionGroupId String?          // Lie debit + credit equilibres d'un transfert interne
+  transferId         String?
+  payoutId           String?
+  liquidityRequestId String?
+  sourceOrDest       String?
+  externalFeeMinor   BigInt           @default(0)
+  reason             String?
+  proofAttachmentId  String?
+  actorId            String
+  createdAt          DateTime         @default(now())
+
+  liquidityAccount   LiquidityAccount @relation(fields: [liquidityAccountId], references: [id], onDelete: Restrict)
+  proofAttachment    Attachment?      @relation(fields: [proofAttachmentId], references: [id])
+
+  @@index([liquidityAccountId, createdAt])
+  @@index([transactionGroupId])
+  @@index([type, createdAt])
+}
+
+model FundReservation {
+  id                 String            @id @default(uuid())
+  liquidityAccountId String
+  amountMinor        BigInt
+  purpose            String
+  referenceId        String
+  status             ReservationStatus @default(ACTIVE)
+  expiresAt          DateTime?
+  releasedAt         DateTime?
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+
+  liquidityAccount   LiquidityAccount  @relation(fields: [liquidityAccountId], references: [id], onDelete: Restrict)
+
+  @@index([liquidityAccountId, status])
+  @@index([referenceId])
+}
+
+model BalanceDeclaration {
+  id                 String            @id @default(uuid())
+  liquidityAccountId String
+  operatorId         String
+  type               DeclarationType
+  calculatedMinor    BigInt
+  declaredMinor      BigInt
+  discrepancyMinor   BigInt
+  source             String?
+  note               String?
+  proofAttachmentId  String?
+  status             DeclarationStatus @default(PENDING_REVIEW)
+  reviewedById       String?
+  reviewedAt         DateTime?
+  createdAt          DateTime          @default(now())
+
+  liquidityAccount   LiquidityAccount  @relation(fields: [liquidityAccountId], references: [id], onDelete: Restrict)
+  proofAttachment    Attachment?       @relation(fields: [proofAttachmentId], references: [id])
+
+  @@index([liquidityAccountId, createdAt])
+  @@index([status])
+}
+
+model LiquidityRequest {
+  id                   String                 @id @default(uuid())
+  reference            String                 @unique
+  requesterOperatorId  String
+  targetOperatorId     String
+  countryId            String
+  currencyCode         String
+  paymentMethodId      String
+  requestedAmountMinor BigInt
+  proposedAmountMinor  BigInt?
+  agreedAmountMinor    BigInt?
+  externalFeeMinor     BigInt                 @default(0)
+  status               LiquidityRequestStatus @default(SENT)
+  reason               String
+  rejectionReason      String?
+  proofReference       String?
+  proofAttachmentId    String?
+  handoverDeclaredAt   DateTime?
+  receiptConfirmedAt   DateTime?
+  finalizedAt          DateTime?
+  expiresAt            DateTime?
+  createdAt            DateTime               @default(now())
+  updatedAt            DateTime               @updatedAt
+
+  requesterOperator    User                   @relation("RequesterOperator", fields: [requesterOperatorId], references: [id])
+  targetOperator       User                   @relation("TargetOperator", fields: [targetOperatorId], references: [id])
+  country              Country                @relation(fields: [countryId], references: [id])
+  paymentMethod        PaymentMethod          @relation(fields: [paymentMethodId], references: [id])
+  proofAttachment      Attachment?            @relation(fields: [proofAttachmentId], references: [id])
+  disputes             Dispute[]
+
+  @@index([requesterOperatorId, status])
+  @@index([targetOperatorId, status])
+  @@index([countryId, status])
+}
+
+model Dispute {
+  id                 String           @id @default(uuid())
+  reference          String           @unique
+  liquidityRequestId String?
+  transferId         String?
+  openedById         String
+  reason             String
+  status             DisputeStatus    @default(OPEN)
+  resolvedById       String?
+  resolutionNote     String?
+  resolvedAt         DateTime?
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+
+  liquidityRequest   LiquidityRequest? @relation(fields: [liquidityRequestId], references: [id])
+
+  @@index([status, createdAt])
+}
+
+// ============================================================================
+// 5. DOCUMENTS, PREUVES, NOTIFICATIONS, AUDIT & FIABILITE
+// ============================================================================
+
+model Attachment {
+  id           String   @id @default(uuid())
+  storageKey   String   @unique
+  originalName String
+  mimeType     String
+  sizeBytes    Int
+  sha256       String
+  uploadedById String
+  createdAt    DateTime @default(now())
+
+  payouts           Payout[]
+  cashMovements     CashMovement[]
+  declarations      BalanceDeclaration[]
+  liquidityRequests LiquidityRequest[]
+}
+
+model ReceiptDocument {
+  id             String              @id @default(uuid())
+  reference      String              @unique
+  documentType   ReceiptDocumentType
+  transferId     String?
+  payoutId       String?
+  cashMovementId String?
+  ticketId       String?
+  storageKey     String?
+  locale         String              @default("fr-FR")
+  generatedAt    DateTime            @default(now())
+
+  transfer       Transfer?           @relation(fields: [transferId], references: [id])
+
+  @@index([transferId])
+}
+
+model NotificationTemplate {
+  id           String               @id @default(uuid())
+  code         String
+  locale       String               @default("fr-FR")
+  countryCode  String?
+  channel      NotificationChannel
+  subject      String?
+  bodyTemplate String
+  isActive     Boolean              @default(true)
+  updatedAt    DateTime             @updatedAt
+
+  @@unique([code, locale, channel])
+}
+
+model Notification {
+  id        String               @id @default(uuid())
+  userId    String
+  category  NotificationCategory
+  severity  NotificationSeverity @default(INFO)
+  title     String
+  message   String
+  targetUrl String?
+  metadata  Json?
+  readAt    DateTime?
+  createdAt DateTime             @default(now())
+
+  user      User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt, createdAt])
+}
+
+model NotificationDeliveryLog {
+  id            String              @id @default(uuid())
+  channel       NotificationChannel
+  recipient     String
+  templateCode  String?
+  payloadSummary String
+  status        DeliveryStatus      @default(PENDING)
+  providerRef   String?
+  errorMessage  String?
+  attempts      Int                 @default(0)
+  createdAt     DateTime            @default(now())
+  updatedAt     DateTime            @updatedAt
+
+  @@index([status, createdAt])
+}
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  actorId    String?
+  actorRole  String?
+  ipAddress  String?
+  userAgent  String?
+  action     String
+  entityType String
+  entityId   String
+  beforeJson Json?
+  afterJson  Json?
+  reason     String?
+  createdAt  DateTime @default(now())
+
+  actor      User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([entityType, entityId, createdAt])
+  @@index([actorId, createdAt])
+  @@index([action, createdAt])
+}
+
+model OutboxEvent {
+  id          String    @id @default(uuid())
+  eventType   String
+  payload     Json
+  processedAt DateTime?
+  attempts    Int       @default(0)
+  lastError   String?
+  createdAt   DateTime  @default(now())
+
+  @@index([processedAt, createdAt])
+}
+
+model IdempotencyKey {
+  key          String   @id
+  actorId      String
+  endpoint     String
+  requestHash  String
+  responseCode Int?
+  responseBody Json?
+  expiresAt    DateTime
+  createdAt    DateTime @default(now())
+
+  @@index([expiresAt])
+}

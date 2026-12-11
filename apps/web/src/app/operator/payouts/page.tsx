@@ -1,0 +1,340 @@
+'use client';
+
+import React, { useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Banknote, CheckCircle2, FileText, QrCode, Search } from 'lucide-react';
+import { formatMoneyDisplay } from '@unitransfer/shared';
+import { AppShell } from '@/components/AppShell';
+import { ApiError, apiFetch, getReceiptPdfUrl } from '@/lib/api';
+
+interface TransferRow {
+  id: string;
+  reference: string;
+  status: string;
+  plannedDestPaymentMethodId?: string | null;
+  beneficiary: { firstName: string; lastName: string; phone: string };
+  sender: { firstName: string; lastName: string };
+  corridor: { name: string };
+  financialSnapshot?: {
+    destinationCurrencyCode: string;
+    destinationDecimals: number;
+    netPayoutDestMinor: string;
+  } | null;
+}
+
+interface CashAccount {
+  id: string;
+  currencyCode: string;
+  availableBalanceMinor: string;
+  currency: { symbol: string; decimals: number };
+  paymentMethod: { id: string; name: string };
+}
+
+export default function OperatorPayoutsPage() {
+  const qc = useQueryClient();
+  const [search, setSearch] = useState('');
+  const [selected, setSelected] = useState<TransferRow | null>(null);
+  const [paymentMethodId, setPaymentMethodId] = useState('');
+  const [idVerified, setIdVerified] = useState(false);
+  const [idNumber, setIdNumber] = useState('');
+  const [switchReason, setSwitchReason] = useState('');
+  const [switchConsent, setSwitchConsent] = useState(false);
+  const [issuedQr, setIssuedQr] = useState<{ code: string; qrDataUrl: string } | null>(null);
+
+  const { data: transfers = [], isLoading } = useQuery({
+    queryKey: ['operator-payout-search', search],
+    queryFn: () =>
+      apiFetch<TransferRow[]>(
+        `/transfers?search=${encodeURIComponent(search)}&limit=30`,
+      ),
+  });
+
+  const { data: accounts = [] } = useQuery({
+    queryKey: ['operator-cashbox-accounts'],
+    queryFn: () => apiFetch<CashAccount[]>('/cashbox/accounts'),
+  });
+
+  const issueTicketMutation = useMutation({
+    mutationFn: (transferId: string) =>
+      apiFetch<{ code: string; qrDataUrl: string }>(
+        `/transfers/${transferId}/tickets`,
+        { method: 'POST' },
+      ),
+    onSuccess: (res) => {
+      setIssuedQr(res);
+      void qc.invalidateQueries({ queryKey: ['operator-payout-search'] });
+    },
+  });
+
+  const payoutMutation = useMutation({
+    mutationFn: () => {
+      if (!selected) throw new Error('Aucun transfert sélectionné');
+      return apiFetch<{ reference: string }>(`/transfers/${selected.id}/payout`, {
+        method: 'POST',
+        idempotencyKey: `pay-${selected.id}-${Date.now()}`,
+        body: JSON.stringify({
+          paymentMethodId,
+          beneficiaryIdVerified: idVerified,
+          beneficiaryIdNumber: idNumber || undefined,
+          switchReason: switchReason || undefined,
+          beneficiaryConsentToSwitch: switchConsent,
+        }),
+      });
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['operator-payout-search'] });
+      void qc.invalidateQueries({ queryKey: ['operator-cashbox-accounts'] });
+      void qc.invalidateQueries({ queryKey: ['operator-home-summary'] });
+    },
+  });
+
+  const isSwitched =
+    selected?.plannedDestPaymentMethodId &&
+    paymentMethodId &&
+    selected.plannedDestPaymentMethodId !== paymentMethodId;
+
+  return (
+    <AppShell requiredRole="OPERATOR" title="Retrait / Paiement" showBackToHome>
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className="lg:col-span-2 space-y-4">
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 flex items-center gap-3">
+            <Search className="h-5 w-5 text-slate-400" />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Rechercher par référence, nom bénéficiaire, téléphone ou code ticket..."
+              className="flex-1 text-sm focus:outline-none"
+            />
+          </div>
+
+          <div className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 overflow-hidden">
+            {isLoading ? (
+              <div className="p-6 text-sm text-slate-500">Recherche en cours...</div>
+            ) : transfers.length === 0 ? (
+              <div className="p-6 text-sm text-slate-500">
+                Aucun transfert trouvé dans votre périmètre.
+              </div>
+            ) : (
+              transfers.map((t) => {
+                const payable =
+                  t.status === 'AVAILABLE_FOR_PAYOUT' ||
+                  t.status === 'TICKET_VALIDATED';
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => {
+                      setSelected(t);
+                      setPaymentMethodId(t.plannedDestPaymentMethodId || '');
+                      setIssuedQr(null);
+                      payoutMutation.reset();
+                    }}
+                    className={`w-full text-left p-4 hover:bg-blue-50/60 transition flex items-center justify-between gap-4 cursor-pointer ${
+                      selected?.id === t.id ? 'bg-blue-50' : ''
+                    }`}
+                  >
+                    <div>
+                      <div className="font-mono text-sm font-bold text-[#0a2558]">
+                        {t.reference}
+                      </div>
+                      <div className="text-sm font-semibold text-slate-800">
+                        Bénéficiaire : {t.beneficiary.firstName}{' '}
+                        {t.beneficiary.lastName} ({t.beneficiary.phone})
+                      </div>
+                      <div className="text-xs text-slate-500">{t.corridor.name}</div>
+                    </div>
+                    <div className="text-right">
+                      {t.financialSnapshot && (
+                        <div className="text-sm font-extrabold text-emerald-700">
+                          {formatMoneyDisplay(
+                            t.financialSnapshot.netPayoutDestMinor,
+                            t.financialSnapshot.destinationDecimals,
+                            t.financialSnapshot.destinationCurrencyCode,
+                          )}
+                        </div>
+                      )}
+                      <span
+                        className={`inline-block mt-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                          t.status === 'PAID'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : payable
+                              ? 'bg-blue-100 text-blue-800'
+                              : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {t.status}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        <aside className="bg-white rounded-2xl border border-slate-200 p-5 h-fit space-y-4">
+          <h2 className="text-base font-bold text-[#0a2558]">
+            Action de paiement
+          </h2>
+
+          {!selected ? (
+            <p className="text-xs text-slate-500">
+              Sélectionnez un transfert dans la liste pour vérifier l&apos;identité et procéder au paiement ou à l&apos;émission d&apos;un ticket.
+            </p>
+          ) : payoutMutation.isSuccess ? (
+            <div className="space-y-3 text-center py-4">
+              <CheckCircle2 className="h-12 w-12 text-emerald-500 mx-auto" />
+              <div className="font-bold text-slate-900">Paiement confirmé !</div>
+              <a
+                href={getReceiptPdfUrl(selected.id)}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#0a2558] text-white text-xs font-semibold"
+              >
+                <FileText className="h-4 w-4" />
+                Télécharger le reçu de paiement PDF
+              </a>
+            </div>
+          ) : (
+            <div className="space-y-3.5">
+              <div className="p-3 rounded-xl bg-slate-50 text-xs space-y-1">
+                <div className="font-mono font-bold text-[#0a2558]">
+                  {selected.reference}
+                </div>
+                <div>
+                  Bénéficiaire :{' '}
+                  <strong>
+                    {selected.beneficiary.firstName} {selected.beneficiary.lastName}
+                  </strong>
+                </div>
+                <div>Statut : {selected.status}</div>
+              </div>
+
+              {selected.status === 'AVAILABLE_FOR_PAYOUT' && (
+                <button
+                  type="button"
+                  onClick={() => issueTicketMutation.mutate(selected.id)}
+                  disabled={issueTicketMutation.isPending}
+                  className="w-full py-2 rounded-xl border border-orange-300 bg-orange-50 text-orange-800 text-xs font-bold flex items-center justify-center gap-2 hover:bg-orange-100 cursor-pointer"
+                >
+                  <QrCode className="h-4 w-4" />
+                  Émettre un ticket de retrait (QR)
+                </button>
+              )}
+
+              {issuedQr && (
+                <div className="p-3 rounded-xl border border-orange-200 bg-white text-center space-y-2">
+                  <div className="text-xs font-bold text-orange-700">
+                    Ticket émis : <span className="font-mono">{issuedQr.code}</span>
+                  </div>
+                  <img
+                    src={issuedQr.qrDataUrl}
+                    alt="QR Code Ticket"
+                    className="w-36 h-36 mx-auto"
+                  />
+                  <p className="text-[11px] text-slate-500">
+                    Autorisation de retrait uniquement — ne prouve pas le paiement.
+                  </p>
+                </div>
+              )}
+
+              {payoutMutation.error && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
+                  {(payoutMutation.error as ApiError).message}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Moyen de paiement utilisé *
+                </label>
+                <select
+                  value={paymentMethodId}
+                  onChange={(e) => setPaymentMethodId(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                >
+                  <option value="">Choisir dans votre caisse...</option>
+                  {accounts
+                    .filter(
+                      (a) =>
+                        !selected.financialSnapshot ||
+                        a.currencyCode ===
+                          selected.financialSnapshot.destinationCurrencyCode,
+                    )
+                    .map((a) => (
+                      <option key={a.id} value={a.paymentMethod.id}>
+                        {a.paymentMethod.name} (Dispo:{' '}
+                        {formatMoneyDisplay(
+                          a.availableBalanceMinor,
+                          a.currency.decimals,
+                          a.currency.symbol,
+                        )}
+                        )
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              {isSwitched && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 space-y-2">
+                  <div className="text-xs font-bold text-amber-900">
+                    Changement de moyen (Option C)
+                  </div>
+                  <input
+                    placeholder="Motif du changement *"
+                    value={switchReason}
+                    onChange={(e) => setSwitchReason(e.target.value)}
+                    className="w-full rounded-lg border border-amber-300 px-2.5 py-1.5 text-xs bg-white"
+                  />
+                  <label className="flex items-center gap-2 text-xs text-amber-900">
+                    <input
+                      type="checkbox"
+                      checked={switchConsent}
+                      onChange={(e) => setSwitchConsent(e.target.checked)}
+                    />
+                    Le bénéficiaire a accepté explicitement ce changement
+                  </label>
+                </div>
+              )}
+
+              <input
+                placeholder="Numéro de pièce d'identité vérifiée"
+                value={idNumber}
+                onChange={(e) => setIdNumber(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+              />
+
+              <label className="flex items-start gap-2 text-xs font-semibold text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={idVerified}
+                  onChange={(e) => setIdVerified(e.target.checked)}
+                  className="mt-0.5"
+                />
+                Identité vérifiée et fonds remis au bénéficiaire
+              </label>
+
+              <button
+                type="button"
+                disabled={
+                  !paymentMethodId ||
+                  !idVerified ||
+                  payoutMutation.isPending ||
+                  selected.status === 'PAID'
+                }
+                onClick={() => payoutMutation.mutate()}
+                className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#22c55e] to-[#129b47] text-white font-bold text-sm flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+              >
+                <Banknote className="h-4 w-4" />
+                {payoutMutation.isPending
+                  ? 'Validation atomique...'
+                  : 'Confirmer le paiement'}
+              </button>
+            </div>
+          )}
+        </aside>
+      </div>
+    </AppShell>
+  );
+}

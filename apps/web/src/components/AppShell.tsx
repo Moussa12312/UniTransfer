@@ -1,0 +1,252 @@
+'use client';
+
+import React, { useEffect } from 'react';
+import Link from 'next/link';
+import { usePathname, useRouter } from 'next/navigation';
+import { useQuery } from '@tanstack/react-query';
+import {
+  ArrowLeft,
+  Bell,
+  Globe,
+  Home,
+  LogOut,
+  ShieldCheck,
+  User as UserIcon,
+} from 'lucide-react';
+import { useAuth } from './providers';
+import { apiFetch } from '@/lib/api';
+
+interface AppShellProps {
+  requiredRole: 'OWNER' | 'OPERATOR';
+  title?: string;
+  showBackToHome?: boolean;
+  children: React.ReactNode;
+}
+
+export function AppShell({
+  requiredRole,
+  title,
+  showBackToHome = false,
+  children,
+}: AppShellProps) {
+  const { user, loading, logout } = useAuth();
+  const router = useRouter();
+  const pathname = usePathname();
+
+  useEffect(() => {
+    if (!loading) {
+      if (!user) {
+        router.replace('/login');
+      } else if (user.role !== requiredRole) {
+        router.replace(user.role === 'OWNER' ? '/owner' : '/operator');
+      }
+    }
+  }, [loading, user, requiredRole, router]);
+
+  const { data: notifData } = useQuery({
+    queryKey: ['notifications-badge', user?.id],
+    queryFn: () =>
+      apiFetch<{ unreadCount: number }>('/notifications?limit=1'),
+    enabled: Boolean(user),
+    refetchInterval: 30_000,
+  });
+
+  if (loading || !user || user.role !== requiredRole) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#f3f6fb]">
+        <div className="animate-pulse flex flex-col items-center gap-3">
+          <div className="h-12 w-12 rounded-full bg-[#0a2558]/20" />
+          <p className="text-sm font-medium text-slate-600">
+            Chargement de votre espace UniTransfer...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  const homeHref = requiredRole === 'OWNER' ? '/owner' : '/operator';
+  const notifHref =
+    requiredRole === 'OWNER' ? '/owner/notifications' : '/operator/notifications';
+  const profileHref =
+    requiredRole === 'OWNER' ? '/owner/settings' : '/operator/profile';
+  const initials = `${user.firstName[0] ?? ''}${user.lastName[0] ?? ''}`.toUpperCase();
+  const unreadCount = notifData?.unreadCount ?? 0;
+
+  const handleLogout = async () => {
+    await logout();
+    router.replace('/login');
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#f3f6fb] pb-20 md:pb-0">
+      {/* En-tete compact bleu marine (Sans barre laterale — Decision UX v2.0) */}
+      <header className="sticky top-0 z-30 bg-[#0a2558] text-white shadow-md">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-4 min-w-0">
+            <Link
+              href={homeHref}
+              className="flex items-center gap-2.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 rounded-lg"
+            >
+              <span className="h-10 w-10 rounded-full bg-gradient-to-br from-blue-400 to-blue-600 flex items-center justify-center shadow-inner shrink-0">
+                <Globe className="h-6 w-6 text-white" aria-hidden="true" />
+              </span>
+              <div className="leading-tight">
+                <div className="text-lg font-bold tracking-tight">UniTransfer</div>
+                <div className="text-[11px] text-blue-200 hidden sm:block">
+                  Transferts internationaux
+                </div>
+              </div>
+            </Link>
+
+            {/* Badge pays / agence en lecture seule pour operateur (Section 4.2 & 12.7) */}
+            {requiredRole === 'OPERATOR' && user.country && (
+              <div
+                className="hidden sm:flex items-center gap-2 bg-white/10 border border-white/15 px-3 py-1.5 rounded-full text-xs font-medium"
+                title="Affectation pays et agence (lecture seule)"
+              >
+                <span className="px-1.5 py-0.5 rounded bg-blue-500/40 font-bold">
+                  {user.country.code}
+                </span>
+                <span className="truncate max-w-[200px]">
+                  {user.country.name}
+                  {user.agency ? ` • ${user.agency.name}` : ''}
+                </span>
+              </div>
+            )}
+
+            {requiredRole === 'OWNER' && (
+              <span className="hidden sm:inline-flex items-center gap-1.5 bg-blue-500/25 border border-blue-300/30 px-3 py-1 rounded-full text-xs font-semibold text-blue-100">
+                Supervision Globale
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 sm:gap-3">
+            <Link
+              href={notifHref}
+              aria-label={`Notifications (${unreadCount} non lues)`}
+              className="relative p-2 rounded-full hover:bg-white/10 transition-colors"
+            >
+              <Bell className="h-5 w-5" />
+              {unreadCount > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center">
+                  {unreadCount > 99 ? '99+' : unreadCount}
+                </span>
+              )}
+            </Link>
+
+            <Link
+              href={profileHref}
+              className="hidden md:flex items-center gap-2.5 pl-2 pr-3 py-1 rounded-full hover:bg-white/10 transition-colors"
+            >
+              <span className="h-9 w-9 rounded-full bg-blue-600 font-bold text-sm flex items-center justify-center">
+                {initials}
+              </span>
+              <div className="text-left leading-tight">
+                <div className="text-sm font-semibold">
+                  {user.firstName} {user.lastName}
+                </div>
+                <div className="text-xs text-blue-200">
+                  {user.role === 'OWNER' ? 'Propriétaire' : 'Opérateur'}
+                </div>
+              </div>
+            </Link>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              title="Déconnexion sécurisée"
+              aria-label="Déconnexion sécurisée"
+              className="p-2 rounded-full hover:bg-red-500/20 text-blue-100 hover:text-white transition-colors cursor-pointer"
+            >
+              <LogOut className="h-5 w-5" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Contenu principal */}
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-5">
+        {showBackToHome && (
+          <div className="mb-5 flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-3">
+              <Link
+                href={homeHref}
+                className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#0a2558] bg-white hover:bg-blue-50 border border-slate-200 px-3.5 py-2 rounded-xl shadow-xs transition-colors"
+              >
+                <ArrowLeft className="h-4 w-4" />
+                Accueil
+              </Link>
+              {title && (
+                <h1 className="text-xl sm:text-2xl font-bold text-[#0a2558]">
+                  {title}
+                </h1>
+              )}
+            </div>
+          </div>
+        )}
+        {children}
+      </main>
+
+      {/* Bandeau de reassurance securite (Fidele a Maquette_de_reference.jpeg) */}
+      <footer className="max-w-7xl w-full mx-auto px-4 sm:px-6 pb-6 pt-2">
+        <div className="rounded-2xl bg-gradient-to-r from-[#e8f0fe] via-[#eef4ff] to-[#dce8fc] border border-blue-100 px-5 py-3.5 flex items-center gap-3.5">
+          <span className="h-9 w-9 rounded-xl bg-[#0a2558] text-white flex items-center justify-center shrink-0">
+            <ShieldCheck className="h-5 w-5" />
+          </span>
+          <div>
+            <div className="text-sm font-bold text-[#0a2558]">
+              Votre sécurité, notre priorité
+            </div>
+            <div className="text-xs text-slate-600">
+              Toutes vos opérations sont sécurisées, horodatées et tracées en temps réel.
+            </div>
+          </div>
+        </div>
+      </footer>
+
+      {/* Barre de navigation basse mobile (Fidele a la vue mobile de la maquette) */}
+      <nav
+        aria-label="Navigation mobile"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-200 shadow-lg"
+      >
+        <div className="grid grid-cols-3 h-16">
+          <Link
+            href={homeHref}
+            className={`flex flex-col items-center justify-center gap-1 text-xs font-medium ${
+              pathname === homeHref ? 'text-[#1d64f2]' : 'text-slate-500'
+            }`}
+          >
+            <Home className="h-5 w-5" />
+            Accueil
+          </Link>
+          <Link
+            href={notifHref}
+            className={`relative flex flex-col items-center justify-center gap-1 text-xs font-medium ${
+              pathname === notifHref ? 'text-[#1d64f2]' : 'text-slate-500'
+            }`}
+          >
+            <span className="relative">
+              <Bell className="h-5 w-5" />
+              {unreadCount > 0 && (
+                <span className="absolute -top-1 -right-2 min-w-[16px] h-[16px] px-1 rounded-full bg-red-500 text-white text-[9px] font-bold flex items-center justify-center">
+                  {unreadCount}
+                </span>
+              )}
+            </span>
+            Notifications
+          </Link>
+          <Link
+            href={profileHref}
+            className={`flex flex-col items-center justify-center gap-1 text-xs font-medium ${
+              pathname === profileHref ? 'text-[#1d64f2]' : 'text-slate-500'
+            }`}
+          >
+            <UserIcon className="h-5 w-5" />
+            {requiredRole === 'OWNER' ? 'Paramètres' : 'Profil'}
+          </Link>
+        </div>
+      </nav>
+    </div>
+  );
+}
