@@ -225,12 +225,12 @@ export default function OperatorCashboxPage() {
               ))}
             </select>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <select
                 required
                 value={liqMethodId}
                 onChange={(e) => setLiqMethodId(e.target.value)}
-                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
               >
                 <option value="">Moyen...</option>
                 {accounts.map((a) => (
@@ -244,7 +244,7 @@ export default function OperatorCashboxPage() {
                 placeholder="Montant souhaité"
                 value={liqAmount}
                 onChange={(e) => setLiqAmount(e.target.value)}
-                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
               />
             </div>
 

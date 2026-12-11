@@ -101,14 +101,14 @@ export default function OwnerCommissionsPage() {
                       </div>
                     )}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto">
                     <input
                       placeholder="Nouveau taux"
                       value={ratesDraft[c.id] ?? ''}
                       onChange={(e) =>
                         setRatesDraft((prev) => ({ ...prev, [c.id]: e.target.value }))
                       }
-                      className="rounded-xl border border-slate-300 px-3 py-2 text-xs font-mono w-36"
+                      className="rounded-xl border border-slate-300 px-3 py-2 text-xs font-mono w-full sm:w-36"
                     />
                     <button
                       type="button"
@@ -119,7 +119,7 @@ export default function OwnerCommissionsPage() {
                           rate: ratesDraft[c.id],
                         })
                       }
-                      className="px-3.5 py-2 rounded-xl bg-[#0a2558] text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                      className="px-3.5 py-2 rounded-xl bg-[#0a2558] text-white text-xs font-bold disabled:opacity-50 cursor-pointer shrink-0"
                     >
                       Mettre à jour
                     </button>

@@ -78,19 +78,21 @@ export function AppShell({
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#f3f6fb] pb-20 md:pb-0">
+    <div className="min-h-screen w-full max-w-full overflow-x-hidden flex flex-col bg-[#f3f6fb] pb-24 md:pb-0">
       {/* En-tete compact bleu marine (Sans barre laterale — Decision UX v2.0) */}
-      <header className="sticky top-0 z-30 bg-[#0a2558] text-white shadow-md">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-4 min-w-0">
+      <header className="sticky top-0 z-30 bg-[#0a2558] text-white shadow-md w-full">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-15 sm:h-16 flex items-center justify-between gap-2 sm:gap-3">
+          <div className="flex items-center gap-2.5 sm:gap-4 min-w-0">
             <Link
               href={homeHref}
-              className="flex items-center gap-2.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 rounded-lg"
+              className="flex items-center gap-2 sm:gap-2.5 min-w-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 rounded-lg"
             >
-              <UniTransferLogo size={42} className="shrink-0 drop-shadow-sm" />
-              <div className="leading-tight">
-                <div className="text-lg font-bold tracking-tight">UniTransfer</div>
-                <div className="text-[11px] text-blue-200 hidden sm:block">
+              <UniTransferLogo size={38} className="shrink-0 drop-shadow-sm sm:w-[42px] sm:h-[42px]" />
+              <div className="leading-tight min-w-0">
+                <div className="text-base sm:text-lg font-bold tracking-tight truncate">
+                  UniTransfer
+                </div>
+                <div className="text-[10px] sm:text-[11px] text-blue-200 truncate">
                   Transferts internationaux
                 </div>
               </div>
@@ -164,39 +166,37 @@ export function AppShell({
       </header>
 
       {/* Contenu principal */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-5">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-5 min-w-0">
         {showBackToHome && (
-          <div className="mb-5 flex items-center justify-between gap-3 flex-wrap">
-            <div className="flex items-center gap-3">
-              <Link
-                href={homeHref}
-                className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#0a2558] bg-white hover:bg-blue-50 border border-slate-200 px-3.5 py-2 rounded-xl shadow-xs transition-colors"
-              >
-                <ArrowLeft className="h-4 w-4" />
-                Accueil
-              </Link>
-              {title && (
-                <h1 className="text-xl sm:text-2xl font-bold text-[#0a2558]">
-                  {title}
-                </h1>
-              )}
-            </div>
+          <div className="mb-4 sm:mb-5 flex items-center gap-2.5 sm:gap-3 flex-wrap">
+            <Link
+              href={homeHref}
+              className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-[#0a2558] bg-white hover:bg-blue-50 border border-slate-200 px-3 py-2 rounded-xl shadow-xs transition-colors shrink-0"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              Accueil
+            </Link>
+            {title && (
+              <h1 className="text-lg sm:text-2xl font-bold text-[#0a2558] leading-tight min-w-0 break-words">
+                {title}
+              </h1>
+            )}
           </div>
         )}
         {children}
       </main>
 
       {/* Bandeau de reassurance securite (Fidele a Maquette_de_reference.jpeg) */}
-      <footer className="max-w-7xl w-full mx-auto px-4 sm:px-6 pb-6 pt-2">
-        <div className="rounded-2xl bg-gradient-to-r from-[#e8f0fe] via-[#eef4ff] to-[#dce8fc] border border-blue-100 px-5 py-3.5 flex items-center gap-3.5">
+      <footer className="max-w-7xl w-full mx-auto px-3 sm:px-6 pb-5 pt-2">
+        <div className="rounded-2xl bg-gradient-to-r from-[#e8f0fe] via-[#eef4ff] to-[#dce8fc] border border-blue-100 px-4 sm:px-5 py-3 flex items-center gap-3">
           <span className="h-9 w-9 rounded-xl bg-[#0a2558] text-white flex items-center justify-center shrink-0">
             <ShieldCheck className="h-5 w-5" />
           </span>
-          <div>
-            <div className="text-sm font-bold text-[#0a2558]">
+          <div className="min-w-0">
+            <div className="text-xs sm:text-sm font-bold text-[#0a2558]">
               Votre sécurité, notre priorité
             </div>
-            <div className="text-xs text-slate-600">
+            <div className="text-[11px] sm:text-xs text-slate-600 leading-snug">
               Toutes vos opérations sont sécurisées, horodatées et tracées en temps réel.
             </div>
           </div>
@@ -206,7 +206,7 @@ export function AppShell({
       {/* Barre de navigation basse mobile (Fidele a la vue mobile de la maquette) */}
       <nav
         aria-label="Navigation mobile"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-200 shadow-lg"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur border-t border-slate-200 shadow-lg safe-bottom"
       >
         <div className="grid grid-cols-3 h-16">
           <Link

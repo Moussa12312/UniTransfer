@@ -130,21 +130,21 @@ export default function OperatorPayoutsPage() {
                       setIssuedQr(null);
                       payoutMutation.reset();
                     }}
-                    className={`w-full text-left p-4 hover:bg-blue-50/60 transition flex items-center justify-between gap-4 cursor-pointer ${
+                    className={`w-full text-left p-4 hover:bg-blue-50/60 transition flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4 cursor-pointer ${
                       selected?.id === t.id ? 'bg-blue-50' : ''
                     }`}
                   >
-                    <div>
+                    <div className="min-w-0">
                       <div className="font-mono text-sm font-bold text-[#0a2558]">
                         {t.reference}
                       </div>
-                      <div className="text-sm font-semibold text-slate-800">
+                      <div className="text-sm font-semibold text-slate-800 break-words">
                         Bénéficiaire : {t.beneficiary.firstName}{' '}
                         {t.beneficiary.lastName} ({t.beneficiary.phone})
                       </div>
                       <div className="text-xs text-slate-500">{t.corridor.name}</div>
                     </div>
-                    <div className="text-right">
+                    <div className="flex sm:flex-col items-center sm:items-end justify-between gap-2 shrink-0">
                       {t.financialSnapshot && (
                         <div className="text-sm font-extrabold text-emerald-700">
                           {formatMoneyDisplay(

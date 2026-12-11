@@ -171,20 +171,20 @@ export default function OwnerOperatorsPage() {
               Opérateur créé et comptes de caisse ouverts.
             </div>
           )}
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <input
               required
               placeholder="Prénom"
               value={firstName}
               onChange={(e) => setFirstName(e.target.value)}
-              className="rounded-xl border border-slate-300 px-3 py-2 text-xs"
+              className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-xs"
             />
             <input
               required
               placeholder="Nom"
               value={lastName}
               onChange={(e) => setLastName(e.target.value)}
-              className="rounded-xl border border-slate-300 px-3 py-2 text-xs"
+              className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-xs"
             />
           </div>
           <input
@@ -276,18 +276,18 @@ export default function OwnerOperatorsPage() {
                     {(createAgencyInline.error as ApiError).message}
                   </div>
                 )}
-                <div className="grid grid-cols-2 gap-1.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                   <input
                     placeholder={`Code (ex: ${selectedCountry?.code ?? 'AG'}-01)`}
                     value={agCode}
                     onChange={(e) => setAgCode(e.target.value)}
-                    className="rounded-lg border border-blue-200 bg-white px-2.5 py-1.5 text-xs uppercase"
+                    className="w-full rounded-lg border border-blue-200 bg-white px-2.5 py-2 text-xs uppercase"
                   />
                   <input
                     placeholder="Ville (ex: Dakar)"
                     value={agCity}
                     onChange={(e) => setAgCity(e.target.value)}
-                    className="rounded-lg border border-blue-200 bg-white px-2.5 py-1.5 text-xs"
+                    className="w-full rounded-lg border border-blue-200 bg-white px-2.5 py-2 text-xs"
                   />
                 </div>
                 <input
@@ -371,7 +371,7 @@ export default function OwnerOperatorsPage() {
                       {op.email} • {op.country?.name} / {op.agency?.name}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <button
                       type="button"
                       onClick={() =>

@@ -62,7 +62,7 @@ export default function OperatorProfilePage() {
           <h2 className="text-base font-bold text-[#0a2558]">
             Identité & Affectation (lecture seule)
           </h2>
-          <dl className="grid grid-cols-2 gap-3 text-xs bg-slate-50 p-4 rounded-xl">
+          <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs bg-slate-50 p-4 rounded-xl">
             <div>
               <dt className="text-slate-500">Code opérateur</dt>
               <dd className="font-mono font-bold text-slate-900">

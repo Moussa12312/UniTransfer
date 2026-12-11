@@ -141,15 +141,15 @@ export default function OwnerHomePage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <label htmlFor="owner-country-filter" className="text-xs font-bold text-[#0a2558]">
+        <div className="flex items-center gap-2 w-full sm:w-auto">
+          <label htmlFor="owner-country-filter" className="text-xs font-bold text-[#0a2558] shrink-0">
             Périmètre :
           </label>
           <select
             id="owner-country-filter"
             value={countryId}
             onChange={(e) => setCountryId(e.target.value)}
-            className="rounded-xl bg-white border border-blue-200 px-3.5 py-2 text-xs font-semibold text-[#0a2558] shadow-xs"
+            className="flex-1 sm:flex-none rounded-xl bg-white border border-blue-200 px-3 py-2 text-xs font-semibold text-[#0a2558] shadow-xs min-w-0"
           >
             <option value="">Tous les pays</option>
             {countries.map((c) => (
@@ -207,37 +207,37 @@ export default function OwnerHomePage() {
 
       {/* Grille des 8 grandes cartes d'actions (Section 11 v2.0) */}
       <section aria-label="Rubriques principales propriétaire">
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-4">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
           {OWNER_CARDS.map((card) => {
             const Icon = card.icon;
             return (
               <Link
                 key={card.href}
                 href={card.href}
-                className={`group rounded-2xl bg-gradient-to-br ${card.accent} text-white p-4 sm:p-5 shadow-md hover:shadow-xl hover:-translate-y-0.5 transition-all flex flex-col justify-between min-h-[152px] sm:min-h-[172px]`}
+                className={`group rounded-2xl bg-gradient-to-br ${card.accent} text-white p-3.5 sm:p-5 shadow-md hover:shadow-xl hover:-translate-y-0.5 transition-all flex flex-col justify-between min-h-[136px] sm:min-h-[172px] min-w-0`}
               >
-                <div className="flex items-start justify-between gap-2">
-                  <span className="h-11 w-11 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
-                    <Icon className="h-6 w-6 text-white" />
+                <div className="flex items-start justify-between gap-1.5 min-w-0">
+                  <span className="h-10 w-10 sm:h-11 sm:w-11 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
+                    <Icon className="h-5 w-5 sm:h-6 sm:w-6 text-white" />
                   </span>
                   {card.badge && (
-                    <span className="px-2.5 py-1 rounded-full bg-white/20 text-[11px] font-bold leading-none">
+                    <span className="px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-full bg-white/20 text-[10px] sm:text-[11px] font-bold leading-tight text-right max-w-[96px] sm:max-w-none truncate">
                       {card.badge}
                     </span>
                   )}
                 </div>
 
-                <div className="mt-4 flex items-end justify-between gap-2">
-                  <div>
-                    <div className="text-sm sm:text-base font-bold leading-snug">
+                <div className="mt-3 sm:mt-4 flex items-end justify-between gap-1.5 min-w-0">
+                  <div className="min-w-0">
+                    <div className="text-[13px] sm:text-base font-bold leading-snug break-words">
                       {card.title}
                     </div>
                     <div className="text-xs text-white/80 mt-0.5 hidden sm:block">
                       {card.subtitle}
                     </div>
                   </div>
-                  <span className="h-7 w-7 rounded-full bg-white text-slate-800 flex items-center justify-center shrink-0 group-hover:scale-110 transition-transform">
-                    <ChevronRight className="h-4 w-4" />
+                  <span className="h-6 w-6 sm:h-7 sm:w-7 rounded-full bg-white text-slate-800 flex items-center justify-center shrink-0 group-hover:scale-110 transition-transform">
+                    <ChevronRight className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
                   </span>
                 </div>
               </Link>

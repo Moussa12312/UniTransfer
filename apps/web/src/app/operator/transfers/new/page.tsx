@@ -219,13 +219,13 @@ export default function NewTransferPage() {
                   value={amountMajor}
                   onChange={(e) => setAmountMajor(e.target.value)}
                   placeholder={originCurrency?.decimals === 0 ? 'ex: 100000' : 'ex: 150.00'}
-                  className="flex-1 rounded-xl border border-slate-300 px-3 py-2.5 text-sm"
+                  className="flex-1 min-w-0 rounded-xl border border-slate-300 px-3 py-2.5 text-sm"
                 />
                 <button
                   type="button"
                   onClick={() => quoteMutation.mutate()}
                   disabled={!corridorId || !amountMajor || quoteMutation.isPending}
-                  className="px-4 py-2 rounded-xl bg-blue-50 text-[#1d64f2] font-bold text-xs border border-blue-200 hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-blue-50 text-[#1d64f2] font-bold text-xs border border-blue-200 hover:bg-blue-100 disabled:opacity-50 shrink-0 cursor-pointer"
                 >
                   Calculer
                 </button>

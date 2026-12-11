@@ -237,10 +237,10 @@ export default function OwnerSettingsPage() {
               e.preventDefault();
               createAgency.mutate();
             }}
-            className="grid grid-cols-2 gap-2.5 bg-slate-50 p-4 rounded-xl"
+            className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-slate-50 p-4 rounded-xl"
           >
             {createAgency.error && (
-              <div className="col-span-2 text-xs text-red-700">
+              <div className="sm:col-span-2 text-xs text-red-700">
                 {(createAgency.error as ApiError).message}
               </div>
             )}
@@ -249,13 +249,13 @@ export default function OwnerSettingsPage() {
               placeholder="Code (ex: SN-DKR-02)"
               value={agCode}
               onChange={(e) => setAgCode(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white uppercase"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white uppercase"
             />
             <select
               required
               value={agCountryId}
               onChange={(e) => setAgCountryId(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             >
               <option value="">Pays...</option>
               {countries.map((c) => (
@@ -269,25 +269,25 @@ export default function OwnerSettingsPage() {
               placeholder="Nom de l'agence *"
               value={agName}
               onChange={(e) => setAgName(e.target.value)}
-              className="col-span-2 rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="sm:col-span-2 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             />
             <input
               required
               placeholder="Ville *"
               value={agCity}
               onChange={(e) => setAgCity(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             />
             <input
               placeholder="Téléphone (optionnel)"
               value={agPhone}
               onChange={(e) => setAgPhone(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             />
             <button
               type="submit"
               disabled={createAgency.isPending}
-              className="col-span-2 py-2 rounded-lg bg-[#0a2558] text-white text-xs font-bold cursor-pointer"
+              className="sm:col-span-2 w-full py-2.5 rounded-lg bg-[#0a2558] text-white text-xs font-bold cursor-pointer"
             >
               Ajouter cette agence
             </button>
@@ -322,10 +322,10 @@ export default function OwnerSettingsPage() {
               e.preventDefault();
               createCorridor.mutate();
             }}
-            className="grid grid-cols-2 gap-2.5 bg-slate-50 p-4 rounded-xl"
+            className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-slate-50 p-4 rounded-xl"
           >
             {createCorridor.error && (
-              <div className="col-span-2 text-xs text-red-700">
+              <div className="sm:col-span-2 text-xs text-red-700">
                 {(createCorridor.error as ApiError).message}
               </div>
             )}
@@ -334,13 +334,13 @@ export default function OwnerSettingsPage() {
               placeholder="Nom (ex: Mali (XOF) → Sénégal (XOF))"
               value={corName}
               onChange={(e) => setCorName(e.target.value)}
-              className="col-span-2 rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="sm:col-span-2 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             />
             <select
               required
               value={corOriginCountryId}
               onChange={(e) => setCorOriginCountryId(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             >
               <option value="">Pays d&apos;origine...</option>
               {countries.map((c) => (
@@ -353,7 +353,7 @@ export default function OwnerSettingsPage() {
               required
               value={corDestCountryId}
               onChange={(e) => setCorDestCountryId(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             >
               <option value="">Pays destination...</option>
               {countries.map((c) => (
@@ -365,7 +365,7 @@ export default function OwnerSettingsPage() {
             <select
               value={corOriginCurr}
               onChange={(e) => setCorOriginCurr(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             >
               {currencies.map((c) => (
                 <option key={c.code} value={c.code}>
@@ -376,7 +376,7 @@ export default function OwnerSettingsPage() {
             <select
               value={corDestCurr}
               onChange={(e) => setCorDestCurr(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             >
               {currencies.map((c) => (
                 <option key={c.code} value={c.code}>
@@ -389,33 +389,33 @@ export default function OwnerSettingsPage() {
               placeholder="Taux (ex: 1 ou 655.957)"
               value={corRate}
               onChange={(e) => setCorRate(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white font-mono"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white font-mono"
             />
             <input
               required
               placeholder="Plafond max (unités mineures)"
               value={corMaxAmount}
               onChange={(e) => setCorMaxAmount(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white font-mono"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white font-mono"
             />
             <input
               required
               placeholder="Frais fixes (mineurs)"
               value={corFeeFixed}
               onChange={(e) => setCorFeeFixed(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white font-mono"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white font-mono"
             />
             <input
               required
               placeholder="Frais % (bps: 100=1%)"
               value={corFeeBps}
               onChange={(e) => setCorFeeBps(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white font-mono"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white font-mono"
             />
             <button
               type="submit"
               disabled={createCorridor.isPending}
-              className="col-span-2 py-2 rounded-lg bg-[#0a2558] text-white text-xs font-bold cursor-pointer"
+              className="sm:col-span-2 w-full py-2.5 rounded-lg bg-[#0a2558] text-white text-xs font-bold cursor-pointer"
             >
               Ouvrir ce corridor
             </button>
@@ -463,10 +463,10 @@ export default function OwnerSettingsPage() {
               e.preventDefault();
               createMethod.mutate();
             }}
-            className="grid grid-cols-2 gap-2.5 bg-slate-50 p-4 rounded-xl"
+            className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-slate-50 p-4 rounded-xl"
           >
             {createMethod.error && (
-              <div className="col-span-2 text-xs text-red-700">
+              <div className="sm:col-span-2 text-xs text-red-700">
                 {(createMethod.error as ApiError).message}
               </div>
             )}
@@ -475,14 +475,14 @@ export default function OwnerSettingsPage() {
               placeholder="Code (ex: ML_WAVE_XOF)"
               value={pmCode}
               onChange={(e) => setPmCode(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white uppercase"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white uppercase"
             />
             <input
               required
               placeholder="Nom affiché (ex: Wave)"
               value={pmName}
               onChange={(e) => setPmName(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             />
             <select
               value={pmCategory}
@@ -491,7 +491,7 @@ export default function OwnerSettingsPage() {
                   e.target.value as 'CASH' | 'MOBILE_MONEY' | 'BANK' | 'OTHER',
                 )
               }
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             >
               <option value="MOBILE_MONEY">Portefeuille mobile</option>
               <option value="CASH">Espèces</option>
@@ -502,7 +502,7 @@ export default function OwnerSettingsPage() {
               required
               value={pmCountryId}
               onChange={(e) => setPmCountryId(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             >
               <option value="">Pays...</option>
               {countries.map((c) => (
@@ -514,7 +514,7 @@ export default function OwnerSettingsPage() {
             <select
               value={pmCurrencyCode}
               onChange={(e) => setPmCurrencyCode(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             >
               {currencies.map((c) => (
                 <option key={c.code} value={c.code}>
@@ -526,11 +526,11 @@ export default function OwnerSettingsPage() {
               placeholder="Fournisseur (optionnel)"
               value={pmProvider}
               onChange={(e) => setPmProvider(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             />
             <button
               type="submit"
-              className="col-span-2 py-2 rounded-lg bg-[#0a2558] text-white text-xs font-bold cursor-pointer"
+              className="sm:col-span-2 w-full py-2.5 rounded-lg bg-[#0a2558] text-white text-xs font-bold cursor-pointer"
             >
               Ajouter ce moyen de paiement
             </button>
@@ -578,10 +578,10 @@ export default function OwnerSettingsPage() {
               e.preventDefault();
               createCountry.mutate();
             }}
-            className="grid grid-cols-2 gap-2.5 bg-slate-50 p-4 rounded-xl"
+            className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-slate-50 p-4 rounded-xl"
           >
             {createCountry.error && (
-              <div className="col-span-2 text-xs text-red-700">
+              <div className="sm:col-span-2 text-xs text-red-700">
                 {(createCountry.error as ApiError).message}
               </div>
             )}
@@ -591,33 +591,33 @@ export default function OwnerSettingsPage() {
               placeholder="Code ISO-2 (ex: CI)"
               value={countryCode}
               onChange={(e) => setCountryCode(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white uppercase"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white uppercase"
             />
             <input
               required
               placeholder="Nom (ex: Côte d'Ivoire)"
               value={countryName}
               onChange={(e) => setCountryName(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             />
             <input
               required
               placeholder="Indicatif (ex: +225)"
               value={dialCode}
               onChange={(e) => setDialCode(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             />
             <input
               required
               placeholder="Fuseau (ex: Africa/Abidjan)"
               value={timezone}
               onChange={(e) => setTimezone(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             />
             <select
               value={countryCurrency}
               onChange={(e) => setCountryCurrency(e.target.value)}
-              className="col-span-2 rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="sm:col-span-2 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-xs bg-white"
             >
               {currencies.map((c) => (
                 <option key={c.code} value={c.code}>
@@ -627,7 +627,7 @@ export default function OwnerSettingsPage() {
             </select>
             <button
               type="submit"
-              className="col-span-2 py-2 rounded-lg bg-[#0a2558] text-white text-xs font-bold cursor-pointer"
+              className="sm:col-span-2 w-full py-2.5 rounded-lg bg-[#0a2558] text-white text-xs font-bold cursor-pointer"
             >
               Ajouter ce pays
             </button>
