@@ -9,11 +9,11 @@
 
 html,
 body {
-  background-color: var(--ut-bg);
+  background-color: var(--ut-navy);
   color: #0f172a;
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   max-width: 100vw;
-  overflow-x: hidden;
+  overflow-x: clip;
   -webkit-text-size-adjust: 100%;
 }
 
@@ -26,6 +26,10 @@ body {
   }
 }
 
-.safe-bottom {
-  padding-bottom: env(safe-area-inset-bottom, 0px);
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-bottom-nav {
+  padding-bottom: max(calc(env(safe-area-inset-bottom, 0px) - 14px), 4px);
 }

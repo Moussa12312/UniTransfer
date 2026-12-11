@@ -78,10 +78,10 @@ export function AppShell({
   };
 
   return (
-    <div className="min-h-screen w-full max-w-full overflow-x-hidden flex flex-col bg-[#f3f6fb] pb-24 md:pb-0">
-      {/* En-tete compact bleu marine (Sans barre laterale — Decision UX v2.0) */}
-      <header className="sticky top-0 z-30 bg-[#0a2558] text-white shadow-md w-full">
-        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-15 sm:h-16 flex items-center justify-between gap-2 sm:gap-3">
+    <div className="min-h-[100dvh] w-full max-w-full overflow-x-clip flex flex-col bg-[#f3f6fb] pb-20 md:pb-0">
+      {/* En-tete compact bleu marine avec safe-area iOS (Sans barre laterale — Decision UX v2.0) */}
+      <header className="sticky top-0 z-40 bg-[#0a2558] text-white shadow-md w-full safe-top">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-3">
           <div className="flex items-center gap-2.5 sm:gap-4 min-w-0">
             <Link
               href={homeHref}
@@ -203,12 +203,12 @@ export function AppShell({
         </div>
       </footer>
 
-      {/* Barre de navigation basse mobile (Fidele a la vue mobile de la maquette) */}
+      {/* Barre de navigation basse mobile (Ancree bas avec safe-area iOS compact) */}
       <nav
         aria-label="Navigation mobile"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur border-t border-slate-200 shadow-lg safe-bottom"
+        className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur border-t border-slate-200 shadow-lg safe-bottom-nav"
       >
-        <div className="grid grid-cols-3 h-16">
+        <div className="grid grid-cols-3 h-14">
           <Link
             href={homeHref}
             className={`flex flex-col items-center justify-center gap-1 text-xs font-medium ${
