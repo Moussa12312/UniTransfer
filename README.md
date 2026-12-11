@@ -33,11 +33,14 @@ c:\UniTransfer\
 - Node.js >= 20 (`npm workspaces`)
 - PostgreSQL 16+ (via Docker Desktop avec `docker compose up -d`, ou instance PostgreSQL locale)
 
-### 2. Configuration de l'environnement
+### 2. Configuration de l'environnement (Supabase ou Local/Docker)
 ```powershell
 Copy-Item .env.example .env
-# Adapter DATABASE_URL dans .env selon votre PostgreSQL (port 5433 avec Docker Compose, ou 5432 avec PostgreSQL local)
 ```
+- **Avec Supabase (recommandé)** : dans **Supabase Dashboard → Connect → ORMs (Prisma)**, copiez :
+  - `DATABASE_URL` (Transaction Pooler, port `6543`, avec `?pgbouncer=true&sslmode=require`)
+  - `DIRECT_URL` (Session Pooler / Direct connection, port `5432`, avec `?sslmode=require`, indispensable pour `prisma migrate`)
+- **Avec Docker Compose / PostgreSQL local** : gardez les valeurs par défaut (`localhost:5433` pour Docker ou `localhost:5432` pour PostgreSQL local).
 
 ### 3. Démarrer l'infrastructure Docker (PostgreSQL, Redis, MinIO)
 ```powershell
