@@ -2,7 +2,7 @@
 
 import React, { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Globe, PlusCircle } from 'lucide-react';
+import { ArrowLeftRight, Building2, Globe, PlusCircle } from 'lucide-react';
 import { AppShell } from '@/components/AppShell';
 import { ApiError, apiFetch } from '@/lib/api';
 
@@ -25,6 +25,24 @@ export default function OwnerSettingsPage() {
   const [dialCode, setDialCode] = useState('+');
   const [timezone, setTimezone] = useState('Africa/Abidjan');
   const [countryCurrency, setCountryCurrency] = useState('XOF');
+
+  // Formulaire nouvelle agence
+  const [agCode, setAgCode] = useState('');
+  const [agName, setAgName] = useState('');
+  const [agCountryId, setAgCountryId] = useState('');
+  const [agCity, setAgCity] = useState('');
+  const [agPhone, setAgPhone] = useState('');
+
+  // Formulaire nouveau corridor
+  const [corName, setCorName] = useState('');
+  const [corOriginCountryId, setCorOriginCountryId] = useState('');
+  const [corDestCountryId, setCorDestCountryId] = useState('');
+  const [corOriginCurr, setCorOriginCurr] = useState('XOF');
+  const [corDestCurr, setCorDestCurr] = useState('XOF');
+  const [corRate, setCorRate] = useState('1');
+  const [corFeeFixed, setCorFeeFixed] = useState('1000');
+  const [corFeeBps, setCorFeeBps] = useState('100');
+  const [corMaxAmount, setCorMaxAmount] = useState('5000000');
 
   const { data: countries = [] } = useQuery({
     queryKey: ['settings-countries'],
@@ -49,6 +67,21 @@ export default function OwnerSettingsPage() {
       ),
   });
 
+  const { data: agencies = [] } = useQuery({
+    queryKey: ['settings-agencies'],
+    queryFn: () =>
+      apiFetch<
+        Array<{
+          id: string;
+          code: string;
+          name: string;
+          city: string;
+          isActive: boolean;
+          country: { name: string };
+        }>
+      >('/config/agencies'),
+  });
+
   const { data: methods = [] } = useQuery({
     queryKey: ['settings-methods'],
     queryFn: () =>
@@ -63,6 +96,21 @@ export default function OwnerSettingsPage() {
           country: { name: string };
         }>
       >('/config/payment-methods'),
+  });
+
+  const { data: corridors = [] } = useQuery({
+    queryKey: ['settings-corridors'],
+    queryFn: () =>
+      apiFetch<
+        Array<{
+          id: string;
+          name: string;
+          originCurrencyCode: string;
+          destinationCurrencyCode: string;
+          status: 'ACTIVE' | 'SUSPENDED' | 'CLOSED';
+          exchangeRates: Array<{ rate: string }>;
+        }>
+      >('/config/corridors'),
   });
 
   const createMethod = useMutation({
@@ -114,14 +162,300 @@ export default function OwnerSettingsPage() {
     },
   });
 
+  const createAgency = useMutation({
+    mutationFn: () =>
+      apiFetch('/config/agencies', {
+        method: 'POST',
+        body: JSON.stringify({
+          code: agCode,
+          name: agName,
+          countryId: agCountryId,
+          city: agCity,
+          phone: agPhone || undefined,
+        }),
+      }),
+    onSuccess: () => {
+      setAgCode('');
+      setAgName('');
+      setAgCity('');
+      setAgPhone('');
+      void qc.invalidateQueries({ queryKey: ['settings-agencies'] });
+    },
+  });
+
+  const createCorridor = useMutation({
+    mutationFn: () =>
+      apiFetch('/config/corridors', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: corName,
+          originCountryId: corOriginCountryId,
+          destinationCountryId: corDestCountryId,
+          originCurrencyCode: corOriginCurr,
+          destinationCurrencyCode: corDestCurr,
+          exchangeRate: corRate,
+          feeFixedOriginMinor: corFeeFixed,
+          feePercentBps: Number(corFeeBps || 0),
+          commissionFixedOriginMinor: '0',
+          commissionPercentBps: 50,
+          minAmountOriginMinor: '100',
+          maxAmountOriginMinor: corMaxAmount,
+          allowedWithdrawalModes: ['DIRECT', 'TICKET'],
+          autoAvailableOnOriginReceipt: true,
+          allowDestinationMethodSwitch: true,
+          ticketValidityMinutes: 1440,
+          status: 'ACTIVE',
+        }),
+      }),
+    onSuccess: () => {
+      setCorName('');
+      void qc.invalidateQueries({ queryKey: ['settings-corridors'] });
+    },
+  });
+
+  const toggleCorridor = useMutation({
+    mutationFn: (p: { id: string; status: 'ACTIVE' | 'SUSPENDED' }) =>
+      apiFetch(`/config/corridors/${p.id}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: p.status }),
+      }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['settings-corridors'] }),
+  });
+
   return (
     <AppShell requiredRole="OWNER" title="Paramètres dynamiques" showBackToHome>
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Ajout dynamique de moyens de paiement sans developpeur */}
+        {/* Agences */}
+        <section className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+          <div className="flex items-center gap-2 font-bold text-[#0a2558]">
+            <Building2 className="h-5 w-5 text-[#1d64f2]" />
+            Agences ({agencies.length})
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              createAgency.mutate();
+            }}
+            className="grid grid-cols-2 gap-2.5 bg-slate-50 p-4 rounded-xl"
+          >
+            {createAgency.error && (
+              <div className="col-span-2 text-xs text-red-700">
+                {(createAgency.error as ApiError).message}
+              </div>
+            )}
+            <input
+              required
+              placeholder="Code (ex: SN-DKR-02)"
+              value={agCode}
+              onChange={(e) => setAgCode(e.target.value)}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white uppercase"
+            />
+            <select
+              required
+              value={agCountryId}
+              onChange={(e) => setAgCountryId(e.target.value)}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+            >
+              <option value="">Pays...</option>
+              {countries.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+            <input
+              required
+              placeholder="Nom de l'agence *"
+              value={agName}
+              onChange={(e) => setAgName(e.target.value)}
+              className="col-span-2 rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+            />
+            <input
+              required
+              placeholder="Ville *"
+              value={agCity}
+              onChange={(e) => setAgCity(e.target.value)}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+            />
+            <input
+              placeholder="Téléphone (optionnel)"
+              value={agPhone}
+              onChange={(e) => setAgPhone(e.target.value)}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+            />
+            <button
+              type="submit"
+              disabled={createAgency.isPending}
+              className="col-span-2 py-2 rounded-lg bg-[#0a2558] text-white text-xs font-bold cursor-pointer"
+            >
+              Ajouter cette agence
+            </button>
+          </form>
+
+          <div className="divide-y divide-slate-100">
+            {agencies.map((a) => (
+              <div key={a.id} className="py-2.5 flex items-center justify-between text-xs">
+                <div>
+                  <div className="font-bold text-slate-900">{a.name}</div>
+                  <div className="text-slate-500">
+                    {a.country.name} • {a.city} • <span className="font-mono">{a.code}</span>
+                  </div>
+                </div>
+                <span className="px-2.5 py-1 rounded-lg font-bold bg-emerald-100 text-emerald-800">
+                  Active
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* Corridors */}
+        <section className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+          <div className="flex items-center gap-2 font-bold text-[#0a2558]">
+            <ArrowLeftRight className="h-5 w-5 text-[#1d64f2]" />
+            Corridors internationaux ({corridors.length})
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              createCorridor.mutate();
+            }}
+            className="grid grid-cols-2 gap-2.5 bg-slate-50 p-4 rounded-xl"
+          >
+            {createCorridor.error && (
+              <div className="col-span-2 text-xs text-red-700">
+                {(createCorridor.error as ApiError).message}
+              </div>
+            )}
+            <input
+              required
+              placeholder="Nom (ex: Mali (XOF) → Sénégal (XOF))"
+              value={corName}
+              onChange={(e) => setCorName(e.target.value)}
+              className="col-span-2 rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+            />
+            <select
+              required
+              value={corOriginCountryId}
+              onChange={(e) => setCorOriginCountryId(e.target.value)}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+            >
+              <option value="">Pays d&apos;origine...</option>
+              {countries.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+            <select
+              required
+              value={corDestCountryId}
+              onChange={(e) => setCorDestCountryId(e.target.value)}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+            >
+              <option value="">Pays destination...</option>
+              {countries.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+            <select
+              value={corOriginCurr}
+              onChange={(e) => setCorOriginCurr(e.target.value)}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+            >
+              {currencies.map((c) => (
+                <option key={c.code} value={c.code}>
+                  Origine : {c.code}
+                </option>
+              ))}
+            </select>
+            <select
+              value={corDestCurr}
+              onChange={(e) => setCorDestCurr(e.target.value)}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+            >
+              {currencies.map((c) => (
+                <option key={c.code} value={c.code}>
+                  Dest : {c.code}
+                </option>
+              ))}
+            </select>
+            <input
+              required
+              placeholder="Taux (ex: 1 ou 655.957)"
+              value={corRate}
+              onChange={(e) => setCorRate(e.target.value)}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white font-mono"
+            />
+            <input
+              required
+              placeholder="Plafond max (unités mineures)"
+              value={corMaxAmount}
+              onChange={(e) => setCorMaxAmount(e.target.value)}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white font-mono"
+            />
+            <input
+              required
+              placeholder="Frais fixes (mineurs)"
+              value={corFeeFixed}
+              onChange={(e) => setCorFeeFixed(e.target.value)}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white font-mono"
+            />
+            <input
+              required
+              placeholder="Frais % (bps: 100=1%)"
+              value={corFeeBps}
+              onChange={(e) => setCorFeeBps(e.target.value)}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white font-mono"
+            />
+            <button
+              type="submit"
+              disabled={createCorridor.isPending}
+              className="col-span-2 py-2 rounded-lg bg-[#0a2558] text-white text-xs font-bold cursor-pointer"
+            >
+              Ouvrir ce corridor
+            </button>
+          </form>
+
+          <div className="divide-y divide-slate-100">
+            {corridors.map((c) => (
+              <div key={c.id} className="py-2.5 flex items-center justify-between text-xs">
+                <div>
+                  <div className="font-bold text-slate-900">{c.name}</div>
+                  <div className="text-slate-500">
+                    Taux : <span className="font-mono">{c.exchangeRates[0]?.rate ?? '—'}</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    toggleCorridor.mutate({
+                      id: c.id,
+                      status: c.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE',
+                    })
+                  }
+                  className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
+                    c.status === 'ACTIVE'
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  {c.status}
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* Moyens de paiement configurables */}
         <section className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
           <div className="flex items-center gap-2 font-bold text-[#0a2558]">
             <PlusCircle className="h-5 w-5 text-[#1d64f2]" />
-            Moyens de paiement configurables
+            Moyens de paiement configurables ({methods.length})
           </div>
 
           <form
@@ -141,7 +475,7 @@ export default function OwnerSettingsPage() {
               placeholder="Code (ex: ML_WAVE_XOF)"
               value={pmCode}
               onChange={(e) => setPmCode(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white uppercase"
             />
             <input
               required
@@ -236,7 +570,7 @@ export default function OwnerSettingsPage() {
         <section className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
           <div className="flex items-center gap-2 font-bold text-[#0a2558]">
             <Globe className="h-5 w-5 text-[#1d64f2]" />
-            Pays et devises configurés
+            Pays et devises configurés ({countries.length})
           </div>
 
           <form

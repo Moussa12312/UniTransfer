@@ -2,7 +2,7 @@
 
 import React, { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ShieldBan, UserPlus } from 'lucide-react';
+import { Building2, CheckCircle2, Plus, ShieldBan, UserPlus } from 'lucide-react';
 import { formatMoneyDisplay } from '@unitransfer/shared';
 import { AppShell } from '@/components/AppShell';
 import { ApiError, apiFetch } from '@/lib/api';
@@ -17,6 +17,12 @@ export default function OwnerOperatorsPage() {
   const [countryId, setCountryId] = useState('');
   const [agencyId, setAgencyId] = useState('');
   const [selectedMethods, setSelectedMethods] = useState<string[]>([]);
+
+  // Mini-formulaire inline de creation d'agence si un pays n'a pas encore d'agence
+  const [showNewAgency, setShowNewAgency] = useState(false);
+  const [agCode, setAgCode] = useState('');
+  const [agName, setAgName] = useState('');
+  const [agCity, setAgCity] = useState('');
 
   const { data: operators = [], isLoading } = useQuery({
     queryKey: ['owner-operators'],
@@ -45,15 +51,16 @@ export default function OwnerOperatorsPage() {
   const { data: countries = [] } = useQuery({
     queryKey: ['owner-countries-filter'],
     queryFn: () =>
-      apiFetch<Array<{ id: string; name: string }>>('/config/countries'),
+      apiFetch<Array<{ id: string; code: string; name: string }>>('/config/countries'),
   });
 
   const { data: agencies = [] } = useQuery({
     queryKey: ['owner-agencies', countryId],
     queryFn: () =>
-      apiFetch<Array<{ id: string; name: string; countryId: string }>>(
+      apiFetch<Array<{ id: string; name: string; city: string; countryId: string }>>(
         `/config/agencies${countryId ? `?countryId=${countryId}` : ''}`,
       ),
+    enabled: Boolean(countryId),
   });
 
   const { data: methods = [] } = useQuery({
@@ -62,6 +69,29 @@ export default function OwnerOperatorsPage() {
       apiFetch<Array<{ id: string; name: string; currencyCode: string }>>(
         `/config/payment-methods${countryId ? `?countryId=${countryId}` : ''}`,
       ),
+    enabled: Boolean(countryId),
+  });
+
+  const createAgencyInline = useMutation({
+    mutationFn: () =>
+      apiFetch<{ id: string; name: string }>('/config/agencies', {
+        method: 'POST',
+        body: JSON.stringify({
+          code: agCode,
+          name: agName,
+          city: agCity,
+          countryId,
+        }),
+      }),
+    onSuccess: (created) => {
+      setAgCode('');
+      setAgName('');
+      setAgCity('');
+      setShowNewAgency(false);
+      setAgencyId(created.id);
+      void qc.invalidateQueries({ queryKey: ['owner-agencies', countryId] });
+      void qc.invalidateQueries({ queryKey: ['settings-agencies'] });
+    },
   });
 
   const createOp = useMutation({
@@ -87,6 +117,7 @@ export default function OwnerOperatorsPage() {
       setPassword('');
       setSelectedMethods([]);
       void qc.invalidateQueries({ queryKey: ['owner-operators'] });
+      void qc.invalidateQueries({ queryKey: ['owner-summary'] });
     },
   });
 
@@ -113,6 +144,8 @@ export default function OwnerOperatorsPage() {
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['owner-operators'] }),
   });
 
+  const selectedCountry = countries.find((c) => c.id === countryId);
+
   return (
     <AppShell requiredRole="OWNER" title="Gestion des opérateurs" showBackToHome>
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -128,8 +161,14 @@ export default function OwnerOperatorsPage() {
             Créer un opérateur
           </div>
           {createOp.error && (
-            <div className="p-2.5 rounded-xl bg-red-50 text-xs text-red-700">
+            <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
               {(createOp.error as ApiError).message}
+            </div>
+          )}
+          {createOp.isSuccess && (
+            <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-center gap-1.5">
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+              Opérateur créé et comptes de caisse ouverts.
             </div>
           )}
           <div className="grid grid-cols-2 gap-2">
@@ -179,6 +218,7 @@ export default function OwnerOperatorsPage() {
               setCountryId(e.target.value);
               setAgencyId('');
               setSelectedMethods([]);
+              setShowNewAgency(false);
             }}
             className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
           >
@@ -189,19 +229,86 @@ export default function OwnerOperatorsPage() {
               </option>
             ))}
           </select>
-          <select
-            required
-            value={agencyId}
-            onChange={(e) => setAgencyId(e.target.value)}
-            className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
-          >
-            <option value="">Agence...</option>
-            {agencies.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name}
-              </option>
-            ))}
-          </select>
+
+          <div className="space-y-2">
+            <div className="flex gap-2 items-center">
+              <select
+                required
+                disabled={!countryId}
+                value={agencyId}
+                onChange={(e) => setAgencyId(e.target.value)}
+                className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs disabled:bg-slate-50"
+              >
+                <option value="">
+                  {!countryId
+                    ? "Choisissez d'abord un pays..."
+                    : agencies.length === 0
+                      ? 'Aucune agence dans ce pays'
+                      : 'Sélectionner une agence...'}
+                </option>
+                {agencies.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name} ({a.city})
+                  </option>
+                ))}
+              </select>
+              {countryId && (
+                <button
+                  type="button"
+                  onClick={() => setShowNewAgency((v) => !v)}
+                  title="Créer une nouvelle agence dans ce pays"
+                  className="px-2.5 py-2 rounded-xl bg-blue-50 text-[#1d64f2] border border-blue-200 hover:bg-blue-100 text-xs font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Agence
+                </button>
+              )}
+            </div>
+
+            {countryId && (showNewAgency || agencies.length === 0) && (
+              <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200 space-y-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#0a2558]">
+                  <Building2 className="h-3.5 w-3.5" />
+                  Nouvelle agence ({selectedCountry?.name})
+                </div>
+                {createAgencyInline.error && (
+                  <div className="text-[11px] text-red-700">
+                    {(createAgencyInline.error as ApiError).message}
+                  </div>
+                )}
+                <div className="grid grid-cols-2 gap-1.5">
+                  <input
+                    placeholder={`Code (ex: ${selectedCountry?.code ?? 'AG'}-01)`}
+                    value={agCode}
+                    onChange={(e) => setAgCode(e.target.value)}
+                    className="rounded-lg border border-blue-200 bg-white px-2.5 py-1.5 text-xs uppercase"
+                  />
+                  <input
+                    placeholder="Ville (ex: Dakar)"
+                    value={agCity}
+                    onChange={(e) => setAgCity(e.target.value)}
+                    className="rounded-lg border border-blue-200 bg-white px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+                <input
+                  placeholder="Nom de l'agence (ex: Agence Dakar Centre)"
+                  value={agName}
+                  onChange={(e) => setAgName(e.target.value)}
+                  className="w-full rounded-lg border border-blue-200 bg-white px-2.5 py-1.5 text-xs"
+                />
+                <button
+                  type="button"
+                  disabled={!agCode || !agName || !agCity || createAgencyInline.isPending}
+                  onClick={() => createAgencyInline.mutate()}
+                  className="w-full py-1.5 rounded-lg bg-[#1d64f2] text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                >
+                  {createAgencyInline.isPending
+                    ? 'Création...'
+                    : "Créer et sélectionner l'agence"}
+                </button>
+              </div>
+            )}
+          </div>
 
           {methods.length > 0 && (
             <div className="space-y-1.5 pt-1">
@@ -237,7 +344,7 @@ export default function OwnerOperatorsPage() {
           <button
             type="submit"
             disabled={createOp.isPending}
-            className="w-full py-2.5 rounded-xl bg-[#0a2558] text-white text-xs font-bold cursor-pointer"
+            className="w-full py-2.5 rounded-xl bg-[#0a2558] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
           >
             Créer et ouvrir les caisses
           </button>
