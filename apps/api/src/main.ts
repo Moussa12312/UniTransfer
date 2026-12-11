@@ -13,9 +13,23 @@ async function bootstrap() {
   app.use(helmet());
   app.use(cookieParser());
 
-  const corsOrigin = process.env.CORS_ORIGIN || 'http://localhost:3000';
+  const corsOrigins = (process.env.CORS_ORIGIN || 'http://localhost:3000')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
   app.enableCors({
-    origin: corsOrigin.split(',').map((s) => s.trim()),
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true);
+      if (corsOrigins.includes(origin)) return callback(null, true);
+      if (
+        process.env.NODE_ENV !== 'production' &&
+        /^https:\/\/[a-z0-9-]+\.ngrok(-free)?\.(app|dev|io)$/i.test(origin)
+      ) {
+        return callback(null, true);
+      }
+      return callback(new Error('Origine CORS non autorisée'), false);
+    },
     credentials: true,
   });
 

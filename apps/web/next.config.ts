@@ -6,6 +6,13 @@ const INTERNAL_API_URL =
 const nextConfig: NextConfig = {
   transpilePackages: ['@unitransfer/shared'],
   reactStrictMode: true,
+  allowedDevOrigins: [
+    '*.ngrok-free.dev',
+    '*.ngrok-free.app',
+    '*.ngrok.io',
+    'localhost',
+    '127.0.0.1',
+  ],
   async rewrites() {
     return [
       {
