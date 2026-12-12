@@ -8,7 +8,8 @@ import type { NextRequest } from 'next/server';
  */
 export function middleware(request: NextRequest) {
   const hasSessionCookie =
-    request.cookies.has('ut_access') || request.cookies.has('ut_refresh');
+    request.cookies.has('ut_access_token') ||
+    request.cookies.has('ut_refresh_token');
 
   if (!hasSessionCookie) {
     const loginUrl = new URL('/login', request.url);
