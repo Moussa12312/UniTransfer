@@ -574,69 +574,182 @@ export class TransfersService {
     reason: string,
     actor: AuthenticatedUser,
   ) {
-    const transfer = await this.prisma.transfer.findUnique({ where: { id } });
-    if (!transfer) throw new NotFoundException('Transfert introuvable');
-
-    if (
-      !canTransitionTransfer(
-        transfer.status as (typeof TRANSFER_STATUS)[keyof typeof TRANSFER_STATUS],
-        nextStatus as (typeof TRANSFER_STATUS)[keyof typeof TRANSFER_STATUS],
-      )
-    ) {
+    const trimmedReason = String(reason ?? '').trim();
+    if (nextStatus === TransferStatus.CANCELLED && trimmedReason.length < 10) {
       throw new BadRequestException(
-        `Transition de statut interdite : ${transfer.status} -> ${nextStatus}`,
+        "Un motif d'annulation détaillé (10 caractères minimum) est obligatoire",
       );
     }
 
-    return this.prisma.$transaction(async (tx) => {
-      const updated = await tx.transfer.update({
-        where: { id },
-        data: {
-          status: nextStatus,
-          ...(nextStatus === TransferStatus.AVAILABLE_FOR_PAYOUT
-            ? { availableAt: new Date() }
-            : {}),
-        },
-      });
-      await tx.transferEvent.create({
-        data: {
-          transferId: id,
-          fromStatus: transfer.status,
-          toStatus: nextStatus,
-          actorId: actor.id,
-          reason,
-        },
-      });
-      await this.audit.log(
-        {
-          actorId: actor.id,
-          actorRole: actor.role,
-          action: `TRANSFER_STATUS_${nextStatus}`,
-          entityType: 'Transfer',
-          entityId: id,
-          beforeJson: { status: transfer.status },
-          afterJson: { status: nextStatus },
-          reason,
-        },
-        tx,
-      );
+    return this.prisma.$transaction(
+      async (tx) => {
+        // Verrou atomique sur le transfert pour eviter toute course annulation <-> paiement (C2)
+        const locked = await tx.$queryRaw<Array<{ id: string }>>`
+          SELECT id FROM "Transfer" WHERE id = ${id} FOR UPDATE
+        `;
+        if (locked.length === 0) {
+          throw new NotFoundException('Transfert introuvable');
+        }
 
-      if (nextStatus === TransferStatus.AVAILABLE_FOR_PAYOUT) {
-        await this.notifications.notifyCountryOperators(
-          transfer.destinationCountryId,
+        const transfer = await tx.transfer.findUniqueOrThrow({
+          where: { id },
+          include: { financialSnapshot: true, payout: true },
+        });
+
+        if (transfer.payout || transfer.status === TransferStatus.PAID) {
+          throw new ConflictException(
+            'Impossible de modifier un transfert déjà payé au bénéficiaire',
+          );
+        }
+
+        if (
+          !canTransitionTransfer(
+            transfer.status as (typeof TRANSFER_STATUS)[keyof typeof TRANSFER_STATUS],
+            nextStatus as (typeof TRANSFER_STATUS)[keyof typeof TRANSFER_STATUS],
+          )
+        ) {
+          throw new ConflictException(
+            `Transition de statut interdite : ${transfer.status} -> ${nextStatus}`,
+          );
+        }
+
+        // Revoquer/bloquer les tickets actifs si le transfert est annule ou mis en revue (C2)
+        if (
+          nextStatus === TransferStatus.CANCELLED ||
+          nextStatus === TransferStatus.UNDER_REVIEW
+        ) {
+          await tx.withdrawalTicket.updateMany({
+            where: {
+              transferId: id,
+              status: {
+                in: [TicketStatus.VALID, TicketStatus.PRESENTED_VALIDATED],
+              },
+            },
+            data: {
+              status:
+                nextStatus === TransferStatus.CANCELLED
+                  ? TicketStatus.CANCELLED
+                  : TicketStatus.BLOCKED,
+            },
+          });
+        }
+
+        // Contre-passation comptable en caisse d'origine en cas d'annulation (H1)
+        if (
+          nextStatus === TransferStatus.CANCELLED &&
+          transfer.financialSnapshot
+        ) {
+          const snap = transfer.financialSnapshot;
+          const originAcc = await tx.liquidityAccount.findUnique({
+            where: {
+              countryId_agencyId_operatorId_currencyCode_paymentMethodId: {
+                countryId: transfer.originCountryId,
+                agencyId: transfer.originAgencyId,
+                operatorId: transfer.originOperatorId,
+                currencyCode: snap.originCurrencyCode,
+                paymentMethodId: transfer.originPaymentMethodId,
+              },
+            },
+            include: { currency: true },
+          });
+
+          if (originAcc) {
+            await tx.$queryRaw`
+              SELECT id FROM "LiquidityAccount" WHERE id = ${originAcc.id} FOR UPDATE
+            `;
+            const updatedAcc = await tx.liquidityAccount.update({
+              where: { id: originAcc.id },
+              data: {
+                calculatedBalanceMinor: { decrement: snap.totalPaidOriginMinor },
+              },
+            });
+
+            await tx.cashMovement.create({
+              data: {
+                reference: generateReference('REF'),
+                liquidityAccountId: originAcc.id,
+                type: CashMovementType.TRANSFER_REFUND_OUT,
+                amountDeltaMinor: -snap.totalPaidOriginMinor,
+                balanceAfterMinor: updatedAcc.calculatedBalanceMinor,
+                transferId: id,
+                sourceOrDest: 'Remboursement expéditeur (annulation)',
+                reason: `Annulation transfert ${transfer.reference} : ${trimmedReason}`,
+                actorId: actor.id,
+              },
+            });
+
+            const refundFormatted = formatMoneyDisplay(
+              snap.totalPaidOriginMinor,
+              originAcc.currency.decimals,
+              originAcc.currency.symbol,
+            );
+            await this.notifications.notifyUser(
+              {
+                userId: transfer.originOperatorId,
+                category: NotificationCategory.TRANSFER,
+                severity: NotificationSeverity.WARNING,
+                title: `Transfert annulé (${transfer.reference})`,
+                message: `Contre-passation de ${refundFormatted} effectuée sur votre caisse. Motif : ${trimmedReason}`,
+                targetUrl: '/operator/history',
+              },
+              tx,
+            );
+          }
+        }
+
+        const updated = await tx.transfer.update({
+          where: { id },
+          data: {
+            status: nextStatus,
+            ...(nextStatus === TransferStatus.AVAILABLE_FOR_PAYOUT
+              ? { availableAt: new Date() }
+              : {}),
+          },
+        });
+
+        await tx.transferEvent.create({
+          data: {
+            transferId: id,
+            fromStatus: transfer.status,
+            toStatus: nextStatus,
+            actorId: actor.id,
+            reason: trimmedReason || `Transition vers ${nextStatus}`,
+          },
+        });
+
+        await this.audit.log(
           {
-            category: NotificationCategory.TRANSFER,
-            severity: NotificationSeverity.SUCCESS,
-            title: `Transfert disponible pour retrait (${transfer.reference})`,
-            message: 'Les fonds sont confirmés à destination. Prêt pour paiement.',
-            targetUrl: '/operator/payouts',
+            actorId: actor.id,
+            actorRole: actor.role,
+            action: `TRANSFER_STATUS_${nextStatus}`,
+            entityType: 'Transfer',
+            entityId: id,
+            beforeJson: { status: transfer.status },
+            afterJson: { status: nextStatus },
+            reason: trimmedReason,
           },
           tx,
         );
-      }
 
-      return updated;
-    });
+        if (nextStatus === TransferStatus.AVAILABLE_FOR_PAYOUT) {
+          await this.notifications.notifyCountryOperators(
+            transfer.destinationCountryId,
+            {
+              category: NotificationCategory.TRANSFER,
+              severity: NotificationSeverity.SUCCESS,
+              title: `Transfert disponible pour retrait (${transfer.reference})`,
+              message:
+                'Les fonds sont confirmés à destination. Prêt pour paiement.',
+              targetUrl: '/operator/payouts',
+            },
+            tx,
+          );
+        }
+
+        return updated;
+      },
+      { timeout: 15000, maxWait: 5000 },
+    );
   }
 
   // ---------------- TICKETS DE RETRAIT (Section 8) ----------------
@@ -722,100 +835,126 @@ export class TransfersService {
   }
 
   /**
-   * Validation d'un ticket (Section 8.3 & 12.4).
-   * REGLE NON NEGOCIABLE : La validation d'un ticket NE VAUT JAMAIS PAIEMENT et NE DEBITE AUCUNE CAISSE.
+   * Validation d'un ticket (Section 8.3 & 12.4 — Durci C2).
+   * REGLE NON NEGOCIABLE :
+   * - Verrouille le transfert associe et exige Transfer.status === TICKET_ISSUED (ne ressuscite JAMAIS un transfert annule ou en revue).
+   * - La validation d'un ticket NE VAUT JAMAIS PAIEMENT et NE DEBITE AUCUNE CAISSE.
    */
   async validateTicket(codeInput: string, actor: AuthenticatedUser) {
-    const code = codeInput.trim().toUpperCase();
-    const ticket = await this.prisma.withdrawalTicket.findUnique({
-      where: { code },
-      include: {
-        transfer: {
-          include: {
-            beneficiary: true,
-            financialSnapshot: true,
-            corridor: true,
-          },
-        },
-      },
-    });
-    if (!ticket) throw new NotFoundException('Ticket introuvable');
-
-    if (
-      actor.role === UserRole.OPERATOR &&
-      ticket.transfer.destinationCountryId !== actor.countryId
-    ) {
-      throw new ForbiddenException('Ce ticket ne concerne pas votre pays');
+    const code = String(codeInput ?? '').trim().toUpperCase();
+    if (!/^TKT-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code)) {
+      throw new BadRequestException('Format de code ticket invalide');
     }
 
-    if (ticket.expiresAt < new Date()) {
-      if (ticket.status === TicketStatus.VALID) {
-        await this.prisma.withdrawalTicket.update({
-          where: { id: ticket.id },
-          data: { status: TicketStatus.EXPIRED },
+    return this.prisma.$transaction(
+      async (tx) => {
+        const ref = await tx.withdrawalTicket.findUnique({
+          where: { code },
+          select: { id: true, transferId: true },
         });
-      }
-      throw new BadRequestException('Ce ticket est expiré');
-    }
+        if (!ref) throw new NotFoundException('Ticket introuvable');
 
-    if (
-      !canTransitionTicket(
-        ticket.status as (typeof TICKET_STATUS)[keyof typeof TICKET_STATUS],
-        TICKET_STATUS.PRESENTED_VALIDATED,
-      )
-    ) {
-      throw new ConflictException(
-        `Ticket non validable (statut actuel : ${ticket.status})`,
-      );
-    }
+        // Verrou atomique sur le transfert parent avant toute verification de statut (C2)
+        await tx.$queryRaw`
+          SELECT id FROM "Transfer" WHERE id = ${ref.transferId} FOR UPDATE
+        `;
 
-    return this.prisma.$transaction(async (tx) => {
-      const updatedTicket = await tx.withdrawalTicket.update({
-        where: { id: ticket.id },
-        data: {
-          status: TicketStatus.PRESENTED_VALIDATED,
-          validatorOperatorId: actor.id,
-          validatorAgencyId: actor.agencyId,
-          validatedAt: new Date(),
-        },
-      });
+        const ticket = await tx.withdrawalTicket.findUniqueOrThrow({
+          where: { id: ref.id },
+          include: {
+            transfer: {
+              include: {
+                beneficiary: true,
+                financialSnapshot: true,
+                corridor: true,
+              },
+            },
+          },
+        });
 
-      // Le transfert passe a TICKET_VALIDATED (JAMAIS PAID ici !)
-      await tx.transfer.update({
-        where: { id: ticket.transferId },
-        data: { status: TransferStatus.TICKET_VALIDATED },
-      });
+        if (
+          actor.role === UserRole.OPERATOR &&
+          ticket.transfer.destinationCountryId !== actor.countryId
+        ) {
+          throw new ForbiddenException('Ce ticket ne concerne pas votre pays');
+        }
 
-      await tx.transferEvent.create({
-        data: {
-          transferId: ticket.transferId,
-          fromStatus: ticket.transfer.status,
-          toStatus: TransferStatus.TICKET_VALIDATED,
-          actorId: actor.id,
-          reason: `Ticket ${ticket.code} vérifié et validé (en attente de remise des fonds)`,
-        },
-      });
+        // Garde stricte de machine d'etats sur le transfert (empeche resurrection CANCELLED / UNDER_REVIEW / PAID)
+        if (ticket.transfer.status !== TransferStatus.TICKET_ISSUED) {
+          throw new ConflictException(
+            `Impossible de valider ce ticket : le transfert est en statut ${ticket.transfer.status}`,
+          );
+        }
 
-      await this.audit.log(
-        {
-          actorId: actor.id,
-          actorRole: actor.role,
-          action: 'TICKET_VALIDATED',
-          entityType: 'WithdrawalTicket',
-          entityId: ticket.id,
-          beforeJson: { status: ticket.status },
-          afterJson: { status: updatedTicket.status },
-        },
-        tx,
-      );
+        if (ticket.expiresAt < new Date()) {
+          if (ticket.status === TicketStatus.VALID) {
+            await tx.withdrawalTicket.update({
+              where: { id: ticket.id },
+              data: { status: TicketStatus.EXPIRED },
+            });
+          }
+          throw new BadRequestException('Ce ticket est expiré');
+        }
 
-      return {
-        ticket: updatedTicket,
-        transfer: ticket.transfer,
-        warning:
-          'Ticket validé uniquement. Procédez maintenant au paiement effectif dans « Retrait / Paiement ».',
-      };
-    });
+        if (
+          !canTransitionTicket(
+            ticket.status as (typeof TICKET_STATUS)[keyof typeof TICKET_STATUS],
+            TICKET_STATUS.PRESENTED_VALIDATED,
+          )
+        ) {
+          throw new ConflictException(
+            `Ticket non validable (statut actuel : ${ticket.status})`,
+          );
+        }
+
+        const updatedTicket = await tx.withdrawalTicket.update({
+          where: { id: ticket.id },
+          data: {
+            status: TicketStatus.PRESENTED_VALIDATED,
+            validatorOperatorId: actor.id,
+            validatorAgencyId: actor.agencyId,
+            validatedAt: new Date(),
+          },
+        });
+
+        // Le transfert passe a TICKET_VALIDATED (JAMAIS PAID ici !)
+        await tx.transfer.update({
+          where: { id: ticket.transferId },
+          data: { status: TransferStatus.TICKET_VALIDATED },
+        });
+
+        await tx.transferEvent.create({
+          data: {
+            transferId: ticket.transferId,
+            fromStatus: ticket.transfer.status,
+            toStatus: TransferStatus.TICKET_VALIDATED,
+            actorId: actor.id,
+            reason: `Ticket ${ticket.code} vérifié et validé (en attente de remise des fonds)`,
+          },
+        });
+
+        await this.audit.log(
+          {
+            actorId: actor.id,
+            actorRole: actor.role,
+            action: 'TICKET_VALIDATED',
+            entityType: 'WithdrawalTicket',
+            entityId: ticket.id,
+            beforeJson: { status: ticket.status },
+            afterJson: { status: updatedTicket.status },
+          },
+          tx,
+        );
+
+        return {
+          ticket: updatedTicket,
+          transfer: ticket.transfer,
+          warning:
+            'Ticket validé uniquement. Procédez maintenant au paiement effectif dans « Retrait / Paiement ».',
+        };
+      },
+      { timeout: 15000, maxWait: 5000 },
+    );
   }
 
   // ---------------- PAIEMENT ATOMIQUE ANTI-DOUBLE PAIEMENT (Section 7 & 21.3) ----------------
@@ -889,6 +1028,18 @@ export class TransfersService {
         throw new ConflictException({
           code: 'TRANSFER_NOT_PAYABLE',
           message: `Paiement refusé : statut actuel ${transfer.status}`,
+        });
+      }
+
+      // Appliquer le mode de retrait configure sur le transfert (H3)
+      if (
+        transfer.withdrawalMode === WithdrawalMode.TICKET &&
+        transfer.status !== TransferStatus.TICKET_VALIDATED
+      ) {
+        throw new ConflictException({
+          code: 'TICKET_REQUIRED',
+          message:
+            'Ce transfert exige l’émission et la validation préalable d’un ticket avant paiement.',
         });
       }
 
@@ -1030,14 +1181,14 @@ export class TransfersService {
         });
       }
 
-      // 7. Debit du compte de liquidite + Creation Payout (UNIQUE transferId) + Statut PAID
-      const newBalance =
-        lockedAccount.calculatedBalanceMinor - snapshot.netPayoutDestMinor;
-
-      await tx.liquidityAccount.update({
+      // 7. Debit atomique du compte de liquidite + Creation Payout (UNIQUE transferId) + Statut PAID
+      const updatedAccount = await tx.liquidityAccount.update({
         where: { id: lockedAccount.id },
-        data: { calculatedBalanceMinor: newBalance },
+        data: {
+          calculatedBalanceMinor: { decrement: snapshot.netPayoutDestMinor },
+        },
       });
+      const newBalance = updatedAccount.calculatedBalanceMinor;
 
       const payoutRef = generateReference('PAY');
       const now = new Date();

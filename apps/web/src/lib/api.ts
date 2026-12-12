@@ -15,31 +15,37 @@ export class ApiError extends Error {
   }
 }
 
-export function getStoredToken(): string | null {
-  if (typeof window === 'undefined') return null;
-  return sessionStorage.getItem('ut_access_token');
-}
+let refreshInFlight: Promise<boolean> | null = null;
 
-export function setStoredToken(token: string | null) {
-  if (typeof window === 'undefined') return;
-  if (token) {
-    sessionStorage.setItem('ut_access_token', token);
-  } else {
-    sessionStorage.removeItem('ut_access_token');
+async function refreshSession(): Promise<boolean> {
+  if (!refreshInFlight) {
+    refreshInFlight = fetch(`${API_BASE}/auth/refresh`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    })
+      .then((r) => r.ok)
+      .catch(() => false)
+      .finally(() => {
+        refreshInFlight = null;
+      });
   }
+  return refreshInFlight;
 }
 
 export async function apiFetch<T>(
   path: string,
   options: RequestInit & { idempotencyKey?: string } = {},
+  retried = false,
 ): Promise<T> {
-  const token = getStoredToken();
   const headers = new Headers(options.headers || {});
-  if (!headers.has('Content-Type') && options.body && !(options.body instanceof FormData)) {
+  if (
+    !headers.has('Content-Type') &&
+    options.body &&
+    !(options.body instanceof FormData)
+  ) {
     headers.set('Content-Type', 'application/json');
-  }
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`);
   }
   if (options.idempotencyKey) {
     headers.set('Idempotency-Key', options.idempotencyKey);
@@ -50,6 +56,23 @@ export async function apiFetch<T>(
     headers,
     credentials: 'include',
   });
+
+  // Reprise automatique de session sur 401 (C5) sans stockage sessionStorage
+  if (
+    res.status === 401 &&
+    !retried &&
+    !path.startsWith('/auth/login') &&
+    !path.startsWith('/auth/refresh') &&
+    !path.startsWith('/auth/logout')
+  ) {
+    const refreshed = await refreshSession();
+    if (refreshed) {
+      return apiFetch<T>(path, options, true);
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('ut:session-expired'));
+    }
+  }
 
   if (!res.ok) {
     let payload: Record<string, unknown> = {};

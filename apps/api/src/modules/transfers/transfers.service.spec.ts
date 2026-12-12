@@ -1,10 +1,16 @@
 import { ConflictException } from '@nestjs/common';
-import { TicketStatus, TransferStatus, UserRole } from '@prisma/client';
+import {
+  CashMovementType,
+  TicketStatus,
+  TransferStatus,
+  UserRole,
+  WithdrawalMode,
+} from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
 import { TransfersService } from './transfers.service';
 
-describe('TransfersService — Règles critiques anti-double paiement & tickets', () => {
-  const actor = {
+describe('TransfersService — Non-régression C2, H1, H3 & anti-double paiement', () => {
+  const opActor = {
     id: 'op-1',
     email: 'ousmane@unitransfer.local',
     firstName: 'Ousmane',
@@ -16,27 +22,93 @@ describe('TransfersService — Règles critiques anti-double paiement & tickets'
     sessionId: 'sess-1',
   };
 
-  it('validateTicket ne marque JAMAIS le transfert comme PAID et ne touche pas la caisse', async () => {
-    const updateTransfer = vi.fn().mockResolvedValue({ status: TransferStatus.TICKET_VALIDATED });
+  const ownerActor = {
+    ...opActor,
+    id: 'owner-1',
+    role: UserRole.OWNER,
+    countryId: null,
+    agencyId: null,
+  };
+
+  it('C2: validateTicket refuse de ressusciter un transfert CANCELLED (409)', async () => {
+    const txMock = {
+      withdrawalTicket: {
+        findUnique: vi.fn().mockResolvedValue({ id: 'tkt-1', transferId: 'trf-1' }),
+        findUniqueOrThrow: vi.fn().mockResolvedValue({
+          id: 'tkt-1',
+          code: 'TKT-ABCD-2345-EFGH',
+          transferId: 'trf-1',
+          status: TicketStatus.VALID,
+          expiresAt: new Date(Date.now() + 3600_000),
+          transfer: {
+            id: 'trf-1',
+            status: TransferStatus.CANCELLED,
+            destinationCountryId: 'country-ml',
+          },
+        }),
+      },
+      $queryRaw: vi.fn().mockResolvedValue([{ id: 'trf-1' }]),
+    };
+
+    const service = new TransfersService(
+      { $transaction: vi.fn((cb: (tx: unknown) => Promise<unknown>) => cb(txMock)) } as never,
+      { log: vi.fn() } as never,
+      {} as never,
+    );
+
+    await expect(
+      service.validateTicket('TKT-ABCD-2345-EFGH', opActor),
+    ).rejects.toThrow(ConflictException);
+  });
+
+  it('C2: validateTicket refuse un transfert UNDER_REVIEW (409)', async () => {
+    const txMock = {
+      withdrawalTicket: {
+        findUnique: vi.fn().mockResolvedValue({ id: 'tkt-1', transferId: 'trf-1' }),
+        findUniqueOrThrow: vi.fn().mockResolvedValue({
+          id: 'tkt-1',
+          code: 'TKT-ABCD-2345-EFGH',
+          transferId: 'trf-1',
+          status: TicketStatus.VALID,
+          expiresAt: new Date(Date.now() + 3600_000),
+          transfer: {
+            id: 'trf-1',
+            status: TransferStatus.UNDER_REVIEW,
+            destinationCountryId: 'country-ml',
+          },
+        }),
+      },
+      $queryRaw: vi.fn().mockResolvedValue([{ id: 'trf-1' }]),
+    };
+
+    const service = new TransfersService(
+      { $transaction: vi.fn((cb: (tx: unknown) => Promise<unknown>) => cb(txMock)) } as never,
+      { log: vi.fn() } as never,
+      {} as never,
+    );
+
+    await expect(
+      service.validateTicket('TKT-ABCD-2345-EFGH', opActor),
+    ).rejects.toThrow(ConflictException);
+  });
+
+  it('C2: validateTicket sur TICKET_ISSUED valide le ticket sans JAMAIS payer ni débiter', async () => {
+    const updateTransfer = vi
+      .fn()
+      .mockResolvedValue({ status: TransferStatus.TICKET_VALIDATED });
     const updateTicket = vi.fn().mockResolvedValue({
       id: 'tkt-1',
-      code: 'TKT-ABCD-1234-EFGH',
+      code: 'TKT-ABCD-2345-EFGH',
       status: TicketStatus.PRESENTED_VALIDATED,
     });
     const liquidityUpdate = vi.fn();
 
     const txMock = {
-      withdrawalTicket: { update: updateTicket },
-      transfer: { update: updateTransfer },
-      transferEvent: { create: vi.fn() },
-      liquidityAccount: { update: liquidityUpdate },
-    };
-
-    const prismaMock = {
       withdrawalTicket: {
-        findUnique: vi.fn().mockResolvedValue({
+        findUnique: vi.fn().mockResolvedValue({ id: 'tkt-1', transferId: 'trf-1' }),
+        findUniqueOrThrow: vi.fn().mockResolvedValue({
           id: 'tkt-1',
-          code: 'TKT-ABCD-1234-EFGH',
+          code: 'TKT-ABCD-2345-EFGH',
           transferId: 'trf-1',
           status: TicketStatus.VALID,
           expiresAt: new Date(Date.now() + 3600_000),
@@ -47,20 +119,21 @@ describe('TransfersService — Règles critiques anti-double paiement & tickets'
             destinationCountryId: 'country-ml',
           },
         }),
+        update: updateTicket,
       },
-      $transaction: vi.fn((cb: (tx: unknown) => Promise<unknown>) => cb(txMock)),
+      $queryRaw: vi.fn().mockResolvedValue([{ id: 'trf-1' }]),
+      transfer: { update: updateTransfer },
+      transferEvent: { create: vi.fn() },
+      liquidityAccount: { update: liquidityUpdate },
     };
 
-    const auditMock = { log: vi.fn() };
-    const notifMock = {};
-
     const service = new TransfersService(
-      prismaMock as never,
-      auditMock as never,
-      notifMock as never,
+      { $transaction: vi.fn((cb: (tx: unknown) => Promise<unknown>) => cb(txMock)) } as never,
+      { log: vi.fn() } as never,
+      {} as never,
     );
 
-    const res = await service.validateTicket('TKT-ABCD-1234-EFGH', actor);
+    const res = await service.validateTicket('TKT-ABCD-2345-EFGH', opActor);
 
     expect(res.ticket.status).toBe(TicketStatus.PRESENTED_VALIDATED);
     expect(updateTransfer).toHaveBeenCalledWith({
@@ -68,6 +141,105 @@ describe('TransfersService — Règles critiques anti-double paiement & tickets'
       data: { status: TransferStatus.TICKET_VALIDATED },
     });
     expect(liquidityUpdate).not.toHaveBeenCalled();
+  });
+
+  it('H1 + C2: annulation révoque les tickets et contre-passe la caisse origine (TRANSFER_REFUND_OUT)', async () => {
+    const revokeTickets = vi.fn().mockResolvedValue({ count: 1 });
+    const updateAccount = vi
+      .fn()
+      .mockResolvedValue({ id: 'acc-1', calculatedBalanceMinor: 900_000n });
+    const createMovement = vi.fn().mockResolvedValue({ id: 'mov-ref-1' });
+
+    const txMock = {
+      $queryRaw: vi.fn().mockResolvedValue([{ id: 'trf-1' }]),
+      transfer: {
+        findUniqueOrThrow: vi.fn().mockResolvedValue({
+          id: 'trf-1',
+          reference: 'UT-261212-1111',
+          status: TransferStatus.AVAILABLE_FOR_PAYOUT,
+          originCountryId: 'country-ml',
+          originAgencyId: 'agency-bko',
+          originOperatorId: 'op-1',
+          originPaymentMethodId: 'pm-cash',
+          destinationCountryId: 'country-fr',
+          payout: null,
+          financialSnapshot: {
+            originCurrencyCode: 'XOF',
+            totalPaidOriginMinor: 100_000n,
+          },
+        }),
+        update: vi.fn().mockResolvedValue({ id: 'trf-1', status: TransferStatus.CANCELLED }),
+      },
+      withdrawalTicket: { updateMany: revokeTickets },
+      liquidityAccount: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'acc-1',
+          currency: { decimals: 0, symbol: 'FCFA' },
+        }),
+        update: updateAccount,
+      },
+      cashMovement: { create: createMovement },
+      transferEvent: { create: vi.fn() },
+    };
+
+    const service = new TransfersService(
+      { $transaction: vi.fn((cb: (tx: unknown) => Promise<unknown>) => cb(txMock)) } as never,
+      { log: vi.fn() } as never,
+      { notifyUser: vi.fn(), notifyCountryOperators: vi.fn() } as never,
+    );
+
+    await service.transitionStatus(
+      'trf-1',
+      TransferStatus.CANCELLED,
+      'Demande expéditeur vérifiée en agence',
+      ownerActor,
+    );
+
+    expect(revokeTickets).toHaveBeenCalled();
+    expect(updateAccount).toHaveBeenCalledWith({
+      where: { id: 'acc-1' },
+      data: { calculatedBalanceMinor: { decrement: 100_000n } },
+    });
+    expect(createMovement).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          type: CashMovementType.TRANSFER_REFUND_OUT,
+          amountDeltaMinor: -100_000n,
+        }),
+      }),
+    );
+  });
+
+  it('H3: executePayout refuse un paiement sans ticket validé lorsque withdrawalMode === TICKET', async () => {
+    const txMock = {
+      $queryRaw: vi.fn().mockResolvedValue([{ id: 'trf-tkt' }]),
+      transfer: {
+        findUniqueOrThrow: vi.fn().mockResolvedValue({
+          id: 'trf-tkt',
+          status: TransferStatus.AVAILABLE_FOR_PAYOUT,
+          withdrawalMode: WithdrawalMode.TICKET,
+          payout: null,
+          destinationCountryId: 'country-ml',
+        }),
+      },
+    };
+
+    const service = new TransfersService(
+      {
+        idempotencyKey: { findUnique: vi.fn().mockResolvedValue(null) },
+        $transaction: vi.fn((cb: (tx: unknown) => Promise<unknown>) => cb(txMock)),
+      } as never,
+      { log: vi.fn() } as never,
+      {} as never,
+    );
+
+    await expect(
+      service.executePayout(
+        'trf-tkt',
+        { paymentMethodId: 'pm-cash', beneficiaryIdVerified: true },
+        opActor,
+      ),
+    ).rejects.toThrow(ConflictException);
   });
 
   it('executePayout refuse catégoriquement un second paiement (TRANSFER_ALREADY_PAID)', async () => {
@@ -83,13 +255,11 @@ describe('TransfersService — Règles critiques anti-double paiement & tickets'
       },
     };
 
-    const prismaMock = {
-      idempotencyKey: { findUnique: vi.fn().mockResolvedValue(null) },
-      $transaction: vi.fn((cb: (tx: unknown) => Promise<unknown>) => cb(txMock)),
-    };
-
     const service = new TransfersService(
-      prismaMock as never,
+      {
+        idempotencyKey: { findUnique: vi.fn().mockResolvedValue(null) },
+        $transaction: vi.fn((cb: (tx: unknown) => Promise<unknown>) => cb(txMock)),
+      } as never,
       { log: vi.fn() } as never,
       {} as never,
     );
@@ -98,7 +268,7 @@ describe('TransfersService — Règles critiques anti-double paiement & tickets'
       service.executePayout(
         'trf-paid',
         { paymentMethodId: 'pm-cash', beneficiaryIdVerified: true },
-        actor,
+        opActor,
       ),
     ).rejects.toThrow(ConflictException);
   });

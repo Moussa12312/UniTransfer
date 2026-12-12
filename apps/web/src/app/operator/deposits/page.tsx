@@ -52,16 +52,19 @@ export default function OperatorDepositsPage() {
     mutationFn: () => {
       if (!selectedAcc) throw new Error('Choisissez un compte de caisse');
       const minor = majorToMinor(amountMajor, selectedAcc.currency.decimals).toString();
-      return apiFetch('/cashbox/deposits', {
-        method: 'POST',
-        body: JSON.stringify({
-          liquidityAccountId: selectedAcc.id,
-          amountMinor: minor,
-          source,
-          referenceExternal: refExt || undefined,
-          note: note || undefined,
-        }),
-      });
+      return apiFetch<{ status: string; requiresApproval?: boolean; message?: string }>(
+        '/cashbox/deposits',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            liquidityAccountId: selectedAcc.id,
+            amountMinor: minor,
+            source,
+            referenceExternal: refExt || undefined,
+            note: note || undefined,
+          }),
+        },
+      );
     },
     onSuccess: () => {
       setAmountMajor('');
@@ -94,9 +97,18 @@ export default function OperatorDepositsPage() {
           )}
 
           {depositMutation.isSuccess && (
-            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-center gap-2">
-              <CheckCircle2 className="h-4 w-4" />
-              Approvisionnement crédité et notifié au propriétaire.
+            <div
+              className={`p-3 rounded-xl border text-xs flex items-center gap-2 ${
+                depositMutation.data?.requiresApproval
+                  ? 'bg-amber-50 border-amber-200 text-amber-900'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              }`}
+            >
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+              {depositMutation.data?.requiresApproval
+                ? depositMutation.data.message ||
+                  'Dépôt au-dessus du seuil : enregistré en attente d’approbation du propriétaire.'
+                : 'Approvisionnement crédité et notifié au propriétaire.'}
             </div>
           )}
 

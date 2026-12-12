@@ -1,30 +1,11 @@
-/* UniTransfer Service Worker — Web Push hors app + Mode Hors Ligne PWA */
+/* UniTransfer Service Worker — Web Push hors app + Cache Shell Public (C6 durci) */
 
-const CACHE_VERSION = 'unitransfer-v2';
+const CACHE_VERSION = 'unitransfer-v3';
 const SHELL_CACHE = `${CACHE_VERSION}-shell`;
-const DATA_CACHE = `${CACHE_VERSION}-data`;
 
+// C6 : uniquement des ressources publiques (JAMAIS de donnees authentifiees ou /api/*)
 const PRECACHE_URLS = [
-  '/',
   '/login',
-  '/operator',
-  '/operator/payouts',
-  '/operator/cashbox',
-  '/operator/history',
-  '/operator/notifications',
-  '/operator/transfers/new',
-  '/operator/tickets',
-  '/operator/deposits',
-  '/operator/profile',
-  '/owner',
-  '/owner/dashboard',
-  '/owner/transfers',
-  '/owner/operators',
-  '/owner/activities',
-  '/owner/commissions',
-  '/owner/notifications',
-  '/owner/reports',
-  '/owner/settings',
   '/manifest.webmanifest',
   '/icon-192.png',
   '/icon-512.png',
@@ -35,10 +16,9 @@ const PRECACHE_URLS = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(SHELL_CACHE).then(async (cache) => {
-      // Cache chaque ressource de façon résiliente sans bloquer l'installation
       await Promise.allSettled(
         PRECACHE_URLS.map((url) =>
-          fetch(url, { credentials: 'include' })
+          fetch(url)
             .then((res) => {
               if (res && res.ok) return cache.put(url, res);
             })
@@ -51,6 +31,7 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
+  // Purge automatiquement les anciennes versions de cache (dont unitransfer-v2-data)
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(
@@ -67,11 +48,13 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   const url = new URL(req.url);
 
-  // Ne jamais intercepter ni cacher les écritures financières (Section 18.5)
   if (req.method !== 'GET') return;
   if (url.origin !== self.location.origin) return;
 
-  // 1. Assets statiques Next.js / images : Cache-First avec mise à jour réseau
+  // C6 : JAMAIS de mise en cache des endpoints API (donnees personnelles / financieres)
+  if (url.pathname.startsWith('/api/')) return;
+
+  // Assets statiques publics Next.js / icônes : Cache-First avec rafraîchissement réseau
   if (
     url.pathname.startsWith('/_next/static/') ||
     url.pathname.endsWith('.png') ||
@@ -95,54 +78,19 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. Lecture API GET (soldes, transferts, notifications, config) : Network-First + Cache Hors Ligne
-  if (url.pathname.startsWith('/api/v1/')) {
-    // Exclure PDF / exports lourds du cache JSON
-    if (url.pathname.endsWith('.pdf') || url.pathname.endsWith('.csv')) return;
-    event.respondWith(
-      fetch(req)
-        .then((res) => {
-          if (res && res.ok) {
-            const clone = res.clone();
-            caches.open(DATA_CACHE).then((c) => c.put(req, clone));
-          }
-          return res;
-        })
-        .catch(async () => {
-          const cached = await caches.match(req);
-          if (cached) return cached;
-          return new Response(
-            JSON.stringify({
-              offline: true,
-              message: 'Mode hors ligne — donnée non encore mise en cache.',
-            }),
-            {
-              status: 503,
-              headers: { 'Content-Type': 'application/json' },
-            },
-          );
-        }),
-    );
-    return;
-  }
-
-  // 3. Navigations HTML : Network-First avec fallback sur cache offline
+  // Navigations HTML : Network-First, repli sur /login hors ligne
   if (req.mode === 'navigate') {
     event.respondWith(
-      fetch(req)
-        .then((res) => {
-          if (res && res.ok) {
-            const clone = res.clone();
-            caches.open(SHELL_CACHE).then((c) => c.put(req, clone));
-          }
-          return res;
-        })
-        .catch(async () => {
-          const cached = await caches.match(req);
-          if (cached) return cached;
-          const fallback = await caches.match('/operator');
-          return fallback || caches.match('/login');
-        }),
+      fetch(req).catch(async () => {
+        const fallback = await caches.match('/login');
+        return (
+          fallback ||
+          new Response(
+            '<!doctype html><html lang="fr"><body style="font-family:sans-serif;padding:24px;background:#f3f6fb;color:#0a2558"><h2>UniTransfer — Hors ligne</h2><p>Connexion réseau requise pour accéder à vos opérations financières sécurisées.</p></body></html>',
+            { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
+          )
+        );
+      }),
     );
   }
 });

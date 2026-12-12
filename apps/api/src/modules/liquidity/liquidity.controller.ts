@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   Param,
+  ParseUUIDPipe,
   Post,
   UseGuards,
 } from '@nestjs/common';
@@ -31,29 +32,15 @@ export class LiquidityController {
 
   @Roles(UserRole.OPERATOR)
   @Post('requests')
-  create(
-    @Body()
-    body: {
-      targetOperatorId: string;
-      paymentMethodId: string;
-      requestedAmountMinor: string;
-      reason: string;
-    },
-    @CurrentUser() user: AuthenticatedUser,
-  ) {
+  create(@Body() body: unknown, @CurrentUser() user: AuthenticatedUser) {
     return this.service.createRequest(body, user);
   }
 
   @Roles(UserRole.OPERATOR)
   @Post('requests/:id/respond')
   respond(
-    @Param('id') id: string,
-    @Body()
-    body: {
-      decision: 'ACCEPT_FULL' | 'PROPOSE_PARTIAL' | 'REJECT' | 'ACCEPT_PROPOSAL';
-      proposedAmountMinor?: string;
-      rejectionReason?: string;
-    },
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.service.respondToRequest(id, body, user);
@@ -62,7 +49,7 @@ export class LiquidityController {
   @Roles(UserRole.OPERATOR)
   @Post('requests/:id/declare-handover')
   declareHandover(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() body: { proofReference?: string; externalFeeMinor?: string },
     @CurrentUser() user: AuthenticatedUser,
   ) {
@@ -71,14 +58,17 @@ export class LiquidityController {
 
   @Roles(UserRole.OPERATOR)
   @Post('requests/:id/confirm-receipt')
-  confirmReceipt(@Param('id') id: string, @CurrentUser() user: AuthenticatedUser) {
+  confirmReceipt(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
     return this.service.confirmReceipt(id, user);
   }
 
   @Roles(UserRole.OPERATOR)
   @Post('requests/:id/dispute')
   openDispute(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body('reason') reason: string,
     @CurrentUser() user: AuthenticatedUser,
   ) {
@@ -88,8 +78,8 @@ export class LiquidityController {
   @Roles(UserRole.OWNER)
   @Post('disputes/:id/resolve')
   resolveDispute(
-    @Param('id') id: string,
-    @Body() body: { decision: 'CONFIRM' | 'CANCEL'; resolutionNote: string },
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.service.resolveDispute(id, body, user);

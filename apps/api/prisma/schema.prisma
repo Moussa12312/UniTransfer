@@ -71,12 +71,19 @@ enum CashMovementType {
   DEPOSIT_SUPPLY
   TRANSFER_ORIGIN_IN
   TRANSFER_PAYOUT_OUT
+  TRANSFER_REFUND_OUT
   INTERNAL_LIQUIDITY_OUT
   INTERNAL_LIQUIDITY_IN
   OWNER_REMITTANCE
   PARTNER_RETURN
   AUTHORIZED_EXPENSE
   ADJUSTMENT_CORRECTION
+}
+
+enum DepositRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
 }
 
 enum ReservationStatus {
@@ -345,9 +352,10 @@ model PaymentMethod {
   providerName         String?
   configEncryptedJson  String?
   isActive             Boolean               @default(true)
-  alwaysRequireProof   Boolean               @default(false)
-  proofThresholdMinor  BigInt                @default(0)
-  maxOperationMinor    BigInt?
+  alwaysRequireProof            Boolean               @default(false)
+  proofThresholdMinor           BigInt                @default(0)
+  depositApprovalThresholdMinor BigInt                @default(500000)
+  maxOperationMinor             BigInt?
   createdAt            DateTime              @default(now())
   updatedAt            DateTime              @updatedAt
 
@@ -663,6 +671,7 @@ model LiquidityAccount {
   movements              CashMovement[]
   reservations           FundReservation[]
   declarations           BalanceDeclaration[]
+  depositRequests        CashDepositRequest[]
 
   @@unique([countryId, agencyId, operatorId, currencyCode, paymentMethodId])
   @@index([operatorId, isActive])
@@ -734,6 +743,30 @@ model BalanceDeclaration {
 
   @@index([liquidityAccountId, createdAt])
   @@index([status])
+}
+
+model CashDepositRequest {
+  id                 String               @id @default(uuid())
+  reference          String               @unique
+  liquidityAccountId String
+  requestedById      String
+  amountMinor        BigInt
+  source             String
+  referenceExternal  String?
+  note               String?
+  status             DepositRequestStatus @default(PENDING)
+  decidedById        String?
+  decisionNote       String?
+  decidedAt          DateTime?
+  cashMovementId     String?
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+
+  liquidityAccount   LiquidityAccount     @relation(fields: [liquidityAccountId], references: [id], onDelete: Restrict)
+
+  @@index([liquidityAccountId, status])
+  @@index([requestedById, createdAt])
+  @@index([status, createdAt])
 }
 
 model LiquidityRequest {

@@ -130,6 +130,7 @@ export class AuthController {
     refreshToken: string,
   ) {
     const isProd = process.env.NODE_ENV === 'production';
+    const refreshDays = Number(process.env.JWT_REFRESH_TTL_DAYS || 7);
     res.cookie('ut_access_token', accessToken, {
       httpOnly: true,
       secure: isProd,
@@ -139,8 +140,8 @@ export class AuthController {
     res.cookie('ut_refresh_token', refreshToken, {
       httpOnly: true,
       secure: isProd,
-      sameSite: 'lax',
-      maxAge: 7 * 24 * 60 * 60 * 1000,
+      sameSite: 'strict',
+      maxAge: refreshDays * 24 * 60 * 60 * 1000,
     });
   }
 }
