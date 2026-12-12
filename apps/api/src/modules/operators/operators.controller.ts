@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Query,
@@ -19,6 +20,7 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { validateWithZod } from '../../common/utils/zod.util';
+import { parseLimit } from '../../common/utils/pagination.util';
 import { OperatorsService } from './operators.service';
 
 @ApiTags('Opérateurs & Activités')
@@ -53,17 +55,37 @@ export class OperatorsController {
   @Roles(UserRole.OWNER)
   @Patch(':id/status')
   updateStatus(
-    @Param('id') id: string,
-    @Body() body: { status: AccountStatus; reason?: string },
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.service.updateStatus(id, body.status, body.reason, user);
+    return this.service.updateStatus(id, body, user);
+  }
+
+  @Roles(UserRole.OWNER)
+  @Post(':id/reset-password')
+  resetPassword(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.service.resetOperatorPassword(id, body, user);
+  }
+
+  @Roles(UserRole.OWNER)
+  @Post(':id/unlock')
+  unlock(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.service.unlockOperator(id, body, user);
   }
 
   @Roles(UserRole.OWNER)
   @Patch(':id/liquidity-block')
   toggleLiquidityBlock(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() body: { blocked: boolean; reason: string },
     @CurrentUser() user: AuthenticatedUser,
   ) {
@@ -82,7 +104,7 @@ export class OperatorsController {
       operatorId,
       countryId,
       agencyId,
-      limit: limit ? Number(limit) : undefined,
+      limit: parseLimit(limit, 50, 200),
     });
   }
 }

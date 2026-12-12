@@ -12,6 +12,7 @@ export interface AuthUser {
   lastName: string;
   phone?: string | null;
   role: 'OWNER' | 'OPERATOR';
+  mfaEnabled?: boolean;
   operatorCode?: string | null;
   country?: { id: string; code: string; name: string; dialCode: string } | null;
   agency?: { id: string; code: string; name: string; city: string } | null;
@@ -22,7 +23,7 @@ interface AuthContextValue {
   loading: boolean;
   isOffline: boolean;
   refreshUser: () => Promise<void>;
-  login: (email: string, password: string) => Promise<AuthUser>;
+  login: (email: string, password: string, mfaCode?: string) => Promise<AuthUser>;
   logout: () => Promise<void>;
 }
 
@@ -104,10 +105,14 @@ export function Providers({ children }: { children: React.ReactNode }) {
     };
   }, [queryClient, refreshUser]);
 
-  const login = async (email: string, password: string) => {
+  const login = async (email: string, password: string, mfaCode?: string) => {
     const res = await apiFetch<{ user: AuthUser }>('/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({
+        email,
+        password,
+        ...(mfaCode ? { mfaCode } : {}),
+      }),
     });
     setUser(res.user);
     queryClient.clear();

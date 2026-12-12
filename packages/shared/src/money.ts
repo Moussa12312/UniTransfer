@@ -11,14 +11,19 @@ export function parseDecimalToScaledBigInt(
   decimalStr: string,
   scaleDecimals: number = 8,
 ): bigint {
-  const cleaned = decimalStr.trim();
+  const cleaned = decimalStr.trim().replace(/\s+/g, '').replace(',', '.');
   if (!/^-?\d+(\.\d+)?$/.test(cleaned)) {
-    throw new Error(`Invalid decimal string: "${decimalStr}"`);
+    throw new Error(`Montant décimal invalide : "${decimalStr}"`);
   }
   const negative = cleaned.startsWith('-');
   const unsigned = negative ? cleaned.slice(1) : cleaned;
   const [intPart, fracPart = ''] = unsigned.split('.');
-  const paddedFrac = fracPart.padEnd(scaleDecimals, '0').slice(0, scaleDecimals);
+  if (fracPart.length > scaleDecimals) {
+    throw new Error(
+      `Maximum ${scaleDecimals} décimale(s) autorisée(s) pour cette devise`,
+    );
+  }
+  const paddedFrac = fracPart.padEnd(scaleDecimals, '0');
   const factor = 10n ** BigInt(scaleDecimals);
   const result = BigInt(intPart) * factor + BigInt(paddedFrac || '0');
   return negative ? -result : result;

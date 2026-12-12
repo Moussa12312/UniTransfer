@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Banknote, CheckCircle2, FileText, QrCode, Search } from 'lucide-react';
 import { formatMoneyDisplay } from '@unitransfer/shared';
@@ -12,7 +12,12 @@ interface TransferRow {
   reference: string;
   status: string;
   plannedDestPaymentMethodId?: string | null;
-  beneficiary: { firstName: string; lastName: string; phone: string };
+  beneficiary: {
+    firstName: string;
+    lastName: string;
+    phone: string;
+    hasRegisteredIdNumber?: boolean;
+  };
   sender: { firstName: string; lastName: string };
   corridor: { name: string };
   financialSnapshot?: {
@@ -20,6 +25,12 @@ interface TransferRow {
     destinationDecimals: number;
     netPayoutDestMinor: string;
   } | null;
+}
+
+function generatePayoutIdemKey(transferId: string): string {
+  return typeof crypto !== 'undefined'
+    ? `pay-${transferId}-${crypto.randomUUID()}`
+    : `pay-${transferId}-${Date.now()}`;
 }
 
 interface CashAccount {
@@ -33,7 +44,9 @@ interface CashAccount {
 export default function OperatorPayoutsPage() {
   const qc = useQueryClient();
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [selected, setSelected] = useState<TransferRow | null>(null);
+  const [payoutIdempotencyKey, setPayoutIdempotencyKey] = useState('');
   const [paymentMethodId, setPaymentMethodId] = useState('');
   const [idVerified, setIdVerified] = useState(false);
   const [idNumber, setIdNumber] = useState('');
@@ -41,11 +54,16 @@ export default function OperatorPayoutsPage() {
   const [switchConsent, setSwitchConsent] = useState(false);
   const [issuedQr, setIssuedQr] = useState<{ code: string; qrDataUrl: string } | null>(null);
 
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search), 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+
   const { data: transfers = [], isLoading } = useQuery({
-    queryKey: ['operator-payout-search', search],
+    queryKey: ['operator-payout-search', debouncedSearch],
     queryFn: () =>
       apiFetch<TransferRow[]>(
-        `/transfers?search=${encodeURIComponent(search)}&limit=30`,
+        `/transfers?search=${encodeURIComponent(debouncedSearch)}&limit=30`,
       ),
   });
 
@@ -71,7 +89,7 @@ export default function OperatorPayoutsPage() {
       if (!selected) throw new Error('Aucun transfert sélectionné');
       return apiFetch<{ reference: string }>(`/transfers/${selected.id}/payout`, {
         method: 'POST',
-        idempotencyKey: `pay-${selected.id}-${Date.now()}`,
+        idempotencyKey: payoutIdempotencyKey || generatePayoutIdemKey(selected.id),
         body: JSON.stringify({
           paymentMethodId,
           beneficiaryIdVerified: idVerified,
@@ -82,6 +100,9 @@ export default function OperatorPayoutsPage() {
       });
     },
     onSuccess: () => {
+      if (selected) {
+        setPayoutIdempotencyKey(generatePayoutIdemKey(selected.id));
+      }
       void qc.invalidateQueries({ queryKey: ['operator-payout-search'] });
       void qc.invalidateQueries({ queryKey: ['operator-cashbox-accounts'] });
       void qc.invalidateQueries({ queryKey: ['operator-home-summary'] });
@@ -126,7 +147,10 @@ export default function OperatorPayoutsPage() {
                     type="button"
                     onClick={() => {
                       setSelected(t);
+                      setPayoutIdempotencyKey(generatePayoutIdemKey(t.id));
                       setPaymentMethodId(t.plannedDestPaymentMethodId || '');
+                      setIdNumber('');
+                      setIdVerified(false);
                       setIssuedQr(null);
                       payoutMutation.reset();
                     }}
@@ -299,10 +323,19 @@ export default function OperatorPayoutsPage() {
               )}
 
               <input
-                placeholder="Numéro de pièce d'identité vérifiée"
+                placeholder={
+                  selected.beneficiary.hasRegisteredIdNumber
+                    ? "N° de pièce d'identité du bénéficiaire (obligatoire *)"
+                    : "Numéro de pièce d'identité vérifiée"
+                }
+                required={Boolean(selected.beneficiary.hasRegisteredIdNumber)}
                 value={idNumber}
                 onChange={(e) => setIdNumber(e.target.value)}
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                className={`w-full rounded-xl border px-3 py-2 text-xs ${
+                  selected.beneficiary.hasRegisteredIdNumber
+                    ? 'border-blue-400 bg-blue-50/40'
+                    : 'border-slate-300'
+                }`}
               />
 
               <label className="flex items-start gap-2 text-xs font-semibold text-slate-700">

@@ -2,7 +2,7 @@
 
 import React, { useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Lock, Mail, ShieldCheck } from 'lucide-react';
+import { KeyRound, Lock, Mail, ShieldCheck } from 'lucide-react';
 import { UniTransferLogo } from '@/components/UniTransferLogo';
 import { useAuth } from '@/components/providers';
 import { ApiError } from '@/lib/api';
@@ -12,6 +12,8 @@ export default function LoginPage() {
   const router = useRouter();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [mfaRequired, setMfaRequired] = useState(false);
+  const [mfaCode, setMfaCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -20,14 +22,21 @@ export default function LoginPage() {
     setError(null);
     setSubmitting(true);
     try {
-      const user = await login(email, password);
+      const user = await login(
+        email,
+        password,
+        mfaRequired ? mfaCode.trim() : undefined,
+      );
       router.replace(user.role === 'OWNER' ? '/owner' : '/operator');
     } catch (err) {
-      setError(
-        err instanceof ApiError
-          ? err.message
-          : 'Impossible de contacter le serveur UniTransfer.',
-      );
+      if (err instanceof ApiError) {
+        if (err.code === 'MFA_REQUIRED' || err.code === 'MFA_INVALID') {
+          setMfaRequired(true);
+        }
+        setError(err.message);
+      } else {
+        setError('Impossible de contacter le serveur UniTransfer.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -108,6 +117,33 @@ export default function LoginPage() {
               />
             </div>
           </div>
+
+          {mfaRequired && (
+            <div>
+              <label
+                htmlFor="mfaCode"
+                className="block text-xs font-semibold text-slate-700 mb-1.5"
+              >
+                Code de vérification MFA (6 chiffres)
+              </label>
+              <div className="relative">
+                <KeyRound className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  id="mfaCode"
+                  type="text"
+                  inputMode="numeric"
+                  pattern="\d{6}"
+                  maxLength={6}
+                  required
+                  autoFocus
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="000000"
+                  className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-blue-400 bg-blue-50/40 font-mono tracking-widest text-sm focus:outline-none focus:ring-2 focus:ring-[#1d64f2] focus:border-transparent"
+                />
+              </div>
+            </div>
+          )}
 
           <button
             type="submit"

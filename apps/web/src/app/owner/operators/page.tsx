@@ -2,7 +2,15 @@
 
 import React, { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Building2, CheckCircle2, Plus, ShieldBan, UserPlus } from 'lucide-react';
+import {
+  Building2,
+  CheckCircle2,
+  KeyRound,
+  LockOpen,
+  Plus,
+  ShieldBan,
+  UserPlus,
+} from 'lucide-react';
 import { formatMoneyDisplay } from '@unitransfer/shared';
 import { AppShell } from '@/components/AppShell';
 import { ApiError, apiFetch } from '@/lib/api';
@@ -24,6 +32,11 @@ export default function OwnerOperatorsPage() {
   const [agName, setAgName] = useState('');
   const [agCity, setAgCity] = useState('');
 
+  // Action proprietaire : reinitialisation mot de passe operateur (Audit H4)
+  const [resetTargetId, setResetTargetId] = useState<string | null>(null);
+  const [resetNewPwd, setResetNewPwd] = useState('');
+  const [actionBanner, setActionBanner] = useState<string | null>(null);
+
   const { data: operators = [], isLoading } = useQuery({
     queryKey: ['owner-operators'],
     queryFn: () =>
@@ -35,6 +48,9 @@ export default function OwnerOperatorsPage() {
           lastName: string;
           email: string;
           status: string;
+          failedLoginAttempts?: number;
+          lockedUntil?: string | null;
+          mfaEnabled?: boolean;
           liquidityBlocked: boolean;
           country?: { name: string } | null;
           agency?: { name: string } | null;
@@ -142,6 +158,37 @@ export default function OwnerOperatorsPage() {
         }),
       }),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['owner-operators'] }),
+  });
+
+  const unlockOp = useMutation({
+    mutationFn: (id: string) =>
+      apiFetch(`/operators/${id}/unlock`, {
+        method: 'POST',
+        body: JSON.stringify({
+          reason: 'Déverrouillage manuel par le propriétaire',
+        }),
+      }),
+    onSuccess: () => {
+      setActionBanner('Compte opérateur déverrouillé et compteur réinitialisé.');
+      void qc.invalidateQueries({ queryKey: ['owner-operators'] });
+    },
+  });
+
+  const resetPwdOp = useMutation({
+    mutationFn: (p: { id: string; newPassword: string }) =>
+      apiFetch(`/operators/${p.id}/reset-password`, {
+        method: 'POST',
+        body: JSON.stringify({
+          newPassword: p.newPassword,
+          reason: 'Réinitialisation mot de passe par le propriétaire',
+        }),
+      }),
+    onSuccess: () => {
+      setResetTargetId(null);
+      setResetNewPwd('');
+      setActionBanner('Mot de passe réinitialisé et sessions actives révoquées.');
+      void qc.invalidateQueries({ queryKey: ['owner-operators'] });
+    },
   });
 
   const selectedCountry = countries.find((c) => c.id === countryId);
@@ -351,81 +398,155 @@ export default function OwnerOperatorsPage() {
         </form>
 
         <div className="lg:col-span-2 space-y-3">
+          {actionBanner && (
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-center justify-between">
+              <span>{actionBanner}</span>
+              <button
+                type="button"
+                onClick={() => setActionBanner(null)}
+                className="font-bold text-emerald-700 cursor-pointer"
+              >
+                ×
+              </button>
+            </div>
+          )}
+          {(unlockOp.error || resetPwdOp.error) && (
+            <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
+              {((unlockOp.error || resetPwdOp.error) as ApiError).message}
+            </div>
+          )}
           {isLoading ? (
             <div className="p-6 text-sm text-slate-500">Chargement des opérateurs...</div>
           ) : (
-            operators.map((op) => (
-              <div
-                key={op.id}
-                className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 shadow-xs"
-              >
-                <div className="flex items-start justify-between gap-3 flex-wrap">
-                  <div>
-                    <div className="font-bold text-slate-900">
-                      {op.firstName} {op.lastName}{' '}
-                      <span className="font-mono text-xs text-slate-500">
-                        ({op.operatorCode})
-                      </span>
-                    </div>
-                    <div className="text-xs text-slate-500">
-                      {op.email} • {op.country?.name} / {op.agency?.name}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        toggleStatus.mutate({
-                          id: op.id,
-                          status: op.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE',
-                        })
-                      }
-                      className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer ${
-                        op.status === 'ACTIVE'
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : 'bg-red-100 text-red-700'
-                      }`}
-                    >
-                      {op.status === 'ACTIVE' ? 'Actif (Suspendre)' : 'Suspendu (Activer)'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        toggleLiqBlock.mutate({
-                          id: op.id,
-                          blocked: !op.liquidityBlocked,
-                        })
-                      }
-                      className={`inline-flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-bold cursor-pointer ${
-                        op.liquidityBlocked
-                          ? 'bg-amber-600 text-white'
-                          : 'bg-slate-100 text-slate-700'
-                      }`}
-                    >
-                      <ShieldBan className="h-3.5 w-3.5" />
-                      {op.liquidityBlocked ? 'Liquidités bloquées' : 'Bloquer liquidités'}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-100">
-                  {op.liquidityAccounts.map((acc) => (
-                    <div key={acc.id} className="p-2.5 rounded-xl bg-slate-50 text-xs">
-                      <div className="text-slate-500 truncate">
-                        {acc.paymentMethod.name}
-                      </div>
-                      <div className="font-extrabold text-[#0a2558]">
-                        {formatMoneyDisplay(
-                          acc.availableBalanceMinor,
-                          acc.currency.decimals,
-                          acc.currency.symbol,
+            operators.map((op) => {
+              const isLocked = Boolean(
+                op.lockedUntil && new Date(op.lockedUntil) > new Date(),
+              );
+              return (
+                <div
+                  key={op.id}
+                  className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 shadow-xs"
+                >
+                  <div className="flex items-start justify-between gap-3 flex-wrap">
+                    <div>
+                      <div className="font-bold text-slate-900 flex items-center gap-2 flex-wrap">
+                        <span>
+                          {op.firstName} {op.lastName}{' '}
+                          <span className="font-mono text-xs text-slate-500">
+                            ({op.operatorCode})
+                          </span>
+                        </span>
+                        {isLocked && (
+                          <span className="px-2 py-0.5 rounded-full bg-red-100 text-red-700 text-[10px] font-bold">
+                            Verrouillé ({op.failedLoginAttempts ?? 0} échecs)
+                          </span>
                         )}
                       </div>
+                      <div className="text-xs text-slate-500">
+                        {op.email} • {op.country?.name} / {op.agency?.name}
+                      </div>
                     </div>
-                  ))}
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          toggleStatus.mutate({
+                            id: op.id,
+                            status: op.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE',
+                          })
+                        }
+                        className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer ${
+                          op.status === 'ACTIVE'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-red-100 text-red-700'
+                        }`}
+                      >
+                        {op.status === 'ACTIVE' ? 'Actif (Suspendre)' : 'Suspendu (Activer)'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          toggleLiqBlock.mutate({
+                            id: op.id,
+                            blocked: !op.liquidityBlocked,
+                          })
+                        }
+                        className={`inline-flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-bold cursor-pointer ${
+                          op.liquidityBlocked
+                            ? 'bg-amber-600 text-white'
+                            : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        <ShieldBan className="h-3.5 w-3.5" />
+                        {op.liquidityBlocked ? 'Liquidités bloquées' : 'Bloquer liquidités'}
+                      </button>
+                      {(isLocked || (op.failedLoginAttempts ?? 0) > 0 || op.status === 'LOCKED') && (
+                        <button
+                          type="button"
+                          onClick={() => unlockOp.mutate(op.id)}
+                          disabled={unlockOp.isPending}
+                          className="inline-flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-bold bg-blue-50 text-[#1d64f2] border border-blue-200 hover:bg-blue-100 cursor-pointer"
+                        >
+                          <LockOpen className="h-3.5 w-3.5" />
+                          Déverrouiller
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setResetTargetId((prev) => (prev === op.id ? null : op.id));
+                          setResetNewPwd('');
+                        }}
+                        className="inline-flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-bold bg-slate-100 text-slate-700 hover:bg-slate-200 cursor-pointer"
+                      >
+                        <KeyRound className="h-3.5 w-3.5" />
+                        Réinitialiser MDP
+                      </button>
+                    </div>
+                  </div>
+
+                  {resetTargetId === op.id && (
+                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                      <input
+                        type="password"
+                        minLength={10}
+                        value={resetNewPwd}
+                        onChange={(e) => setResetNewPwd(e.target.value)}
+                        placeholder="Nouveau mot de passe (10 caractères min.)"
+                        className="flex-1 rounded-lg border border-amber-300 bg-white px-3 py-2 text-xs"
+                      />
+                      <button
+                        type="button"
+                        disabled={resetNewPwd.length < 10 || resetPwdOp.isPending}
+                        onClick={() =>
+                          resetPwdOp.mutate({ id: op.id, newPassword: resetNewPwd })
+                        }
+                        className="px-3.5 py-2 rounded-lg bg-[#0a2558] text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                      >
+                        Valider la réinitialisation
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-100">
+                    {op.liquidityAccounts.map((acc) => (
+                      <div key={acc.id} className="p-2.5 rounded-xl bg-slate-50 text-xs">
+                        <div className="text-slate-500 truncate">
+                          {acc.paymentMethod.name}
+                        </div>
+                        <div className="font-extrabold text-[#0a2558]">
+                          {formatMoneyDisplay(
+                            acc.availableBalanceMinor,
+                            acc.currency.decimals,
+                            acc.currency.symbol,
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>

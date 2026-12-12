@@ -8,11 +8,26 @@ import {
 import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../common/prisma/prisma.service';
 
+/**
+ * Echappement anti-CSV Injection (Audit M4) :
+ * Prefixe par une apostrophe toute cellule commencant par =, +, -, @, \t ou \r
+ * et double les guillemets internes.
+ */
+export function escapeCsvCell(raw: string | number | bigint | null | undefined): string {
+  const str = String(raw ?? '').replace(/\r?\n/g, ' ');
+  const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  const escaped = safe.replace(/"/g, '""');
+  return `"${escaped}"`;
+}
+
 @Injectable()
 export class ReportingService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async getOwnerDashboardSummary(filters?: { countryId?: string }) {
+  async getOwnerDashboardSummary(
+    ownerId: string,
+    filters?: { countryId?: string },
+  ) {
     const startOfToday = new Date();
     startOfToday.setUTCHours(0, 0, 0, 0);
 
@@ -33,7 +48,8 @@ export class ReportingService {
       openDisputesCount,
       unreadNotificationsCount,
       liquidityAccounts,
-      snapshots,
+      sentByOriginCurrency,
+      paidByDestCurrency,
       recentTransfers,
     ] = await Promise.all([
       this.prisma.transfer.count({ where: countryFilter }),
@@ -55,8 +71,9 @@ export class ReportingService {
       this.prisma.dispute.count({
         where: { status: { in: [DisputeStatus.OPEN, DisputeStatus.UNDER_INVESTIGATION] } },
       }),
+      // Filtre sur l'utilisateur courant (Audit H9)
       this.prisma.notification.count({
-        where: { readAt: null, user: { role: UserRole.OWNER } },
+        where: { readAt: null, userId: ownerId },
       }),
       this.prisma.liquidityAccount.findMany({
         where: {
@@ -65,16 +82,31 @@ export class ReportingService {
         },
         include: { country: true, currency: true, paymentMethod: true },
       }),
-      this.prisma.transferFinancialSnapshot.findMany({
-        where: filters?.countryId ? { transfer: countryFilter } : undefined,
-        select: {
-          originCurrencyCode: true,
-          destinationCurrencyCode: true,
+      // Agregation SQL directe par devise (Audit H9 — plus de chargement complet en memoire)
+      this.prisma.transferFinancialSnapshot.groupBy({
+        by: ['originCurrencyCode'],
+        where: {
+          transfer: {
+            ...countryFilter,
+            status: { not: TransferStatus.CANCELLED },
+          },
+        },
+        _sum: {
           principalOriginMinor: true,
           feeOriginMinor: true,
           commissionOriginMinor: true,
+        },
+      }),
+      this.prisma.transferFinancialSnapshot.groupBy({
+        by: ['destinationCurrencyCode'],
+        where: {
+          transfer: {
+            ...countryFilter,
+            status: TransferStatus.PAID,
+          },
+        },
+        _sum: {
           netPayoutDestMinor: true,
-          transfer: { select: { status: true } },
         },
       }),
       this.prisma.transfer.findMany({
@@ -113,36 +145,28 @@ export class ReportingService {
       }
     > = {};
 
-    for (const s of snapshots) {
-      if (!financialsByCurrency[s.originCurrencyCode]) {
-        financialsByCurrency[s.originCurrencyCode] = {
-          currencyCode: s.originCurrencyCode,
+    for (const g of sentByOriginCurrency) {
+      financialsByCurrency[g.originCurrencyCode] = {
+        currencyCode: g.originCurrencyCode,
+        sentPrincipalMinor: g._sum.principalOriginMinor ?? 0n,
+        feesMinor: g._sum.feeOriginMinor ?? 0n,
+        commissionsMinor: g._sum.commissionOriginMinor ?? 0n,
+        paidVolumeMinor: 0n,
+      };
+    }
+
+    for (const g of paidByDestCurrency) {
+      if (!financialsByCurrency[g.destinationCurrencyCode]) {
+        financialsByCurrency[g.destinationCurrencyCode] = {
+          currencyCode: g.destinationCurrencyCode,
           sentPrincipalMinor: 0n,
           feesMinor: 0n,
           commissionsMinor: 0n,
           paidVolumeMinor: 0n,
         };
       }
-      if (s.transfer.status !== TransferStatus.CANCELLED) {
-        financialsByCurrency[s.originCurrencyCode].sentPrincipalMinor +=
-          s.principalOriginMinor;
-        financialsByCurrency[s.originCurrencyCode].feesMinor += s.feeOriginMinor;
-        financialsByCurrency[s.originCurrencyCode].commissionsMinor +=
-          s.commissionOriginMinor;
-      }
-      if (s.transfer.status === TransferStatus.PAID) {
-        if (!financialsByCurrency[s.destinationCurrencyCode]) {
-          financialsByCurrency[s.destinationCurrencyCode] = {
-            currencyCode: s.destinationCurrencyCode,
-            sentPrincipalMinor: 0n,
-            feesMinor: 0n,
-            commissionsMinor: 0n,
-            paidVolumeMinor: 0n,
-          };
-        }
-        financialsByCurrency[s.destinationCurrencyCode].paidVolumeMinor +=
-          s.netPayoutDestMinor;
-      }
+      financialsByCurrency[g.destinationCurrencyCode].paidVolumeMinor =
+        g._sum.netPayoutDestMinor ?? 0n;
     }
 
     // Liquidites disponibles par devise
@@ -315,20 +339,20 @@ export class ReportingService {
     const lines = transfers.map((t) => {
       const s = t.financialSnapshot;
       return [
-        t.reference,
-        t.createdAt.toISOString(),
-        `"${t.corridor.name}"`,
-        t.status,
-        `"${t.sender.firstName} ${t.sender.lastName}"`,
-        `"${t.beneficiary.firstName} ${t.beneficiary.lastName}"`,
-        s?.originCurrencyCode ?? '',
-        s?.principalOriginMinor.toString() ?? '',
-        s?.feeOriginMinor.toString() ?? '',
-        s?.commissionOriginMinor.toString() ?? '',
-        s?.exchangeRate.toString() ?? '',
-        s?.destinationCurrencyCode ?? '',
-        s?.netPayoutDestMinor.toString() ?? '',
-        `"${t.originOperator.firstName} ${t.originOperator.lastName}"`,
+        escapeCsvCell(t.reference),
+        escapeCsvCell(t.createdAt.toISOString()),
+        escapeCsvCell(t.corridor.name),
+        escapeCsvCell(t.status),
+        escapeCsvCell(`${t.sender.firstName} ${t.sender.lastName}`),
+        escapeCsvCell(`${t.beneficiary.firstName} ${t.beneficiary.lastName}`),
+        escapeCsvCell(s?.originCurrencyCode ?? ''),
+        escapeCsvCell(s?.principalOriginMinor.toString() ?? ''),
+        escapeCsvCell(s?.feeOriginMinor.toString() ?? ''),
+        escapeCsvCell(s?.commissionOriginMinor.toString() ?? ''),
+        escapeCsvCell(s?.exchangeRate.toString() ?? ''),
+        escapeCsvCell(s?.destinationCurrencyCode ?? ''),
+        escapeCsvCell(s?.netPayoutDestMinor.toString() ?? ''),
+        escapeCsvCell(`${t.originOperator.firstName} ${t.originOperator.lastName}`),
       ].join(';');
     });
 

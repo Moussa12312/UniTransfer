@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Req,
@@ -11,6 +12,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { loginSchema } from '@unitransfer/shared';
 import { Request, Response } from 'express';
 import {
@@ -26,6 +28,7 @@ import { AuthService } from './auth.service';
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('login')
   async login(
     @Body() body: unknown,
@@ -33,14 +36,20 @@ export class AuthController {
     @Res({ passthrough: true }) res: Response,
   ) {
     const dto = validateWithZod(loginSchema, body);
-    const result = await this.authService.login(dto.email, dto.password, {
-      ipAddress: req.ip,
-      userAgent: req.headers['user-agent'],
-    });
+    const result = await this.authService.login(
+      dto.email,
+      dto.password,
+      dto.mfaCode,
+      {
+        ipAddress: req.ip,
+        userAgent: req.headers['user-agent'],
+      },
+    );
     this.setAuthCookies(res, result.accessToken, result.refreshToken);
     return result;
   }
 
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @Post('refresh')
   async refresh(
     @Body('refreshToken') bodyToken: string | undefined,
@@ -80,7 +89,7 @@ export class AuthController {
   @Patch('profile')
   updateProfile(
     @CurrentUser() user: AuthenticatedUser,
-    @Body() body: { firstName?: string; lastName?: string; phone?: string },
+    @Body() body: unknown,
   ) {
     return this.authService.updatePersonalProfile(user.id, body);
   }
@@ -90,14 +99,36 @@ export class AuthController {
   @Post('change-password')
   changePassword(
     @CurrentUser() user: AuthenticatedUser,
-    @Body() body: { currentPassword: string; newPassword: string },
+    @Body() body: unknown,
   ) {
-    return this.authService.changePassword(
-      user.id,
-      user.sessionId,
-      body.currentPassword,
-      body.newPassword,
-    );
+    return this.authService.changePassword(user.id, user.sessionId, body);
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard)
+  @Post('mfa/setup')
+  setupMfa(@CurrentUser() user: AuthenticatedUser) {
+    return this.authService.setupMfa(user.id);
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard)
+  @Post('mfa/enable')
+  enableMfa(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body('code') code: string,
+  ) {
+    return this.authService.enableMfa(user.id, code);
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard)
+  @Post('mfa/disable')
+  disableMfa(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { password: string; code: string },
+  ) {
+    return this.authService.disableMfa(user.id, body.password, body.code);
   }
 
   @ApiBearerAuth()
@@ -112,7 +143,7 @@ export class AuthController {
   @Delete('sessions/:id')
   revokeSession(
     @CurrentUser() user: AuthenticatedUser,
-    @Param('id') sessionId: string,
+    @Param('id', ParseUUIDPipe) sessionId: string,
   ) {
     return this.authService.revokeSession(user.id, sessionId);
   }

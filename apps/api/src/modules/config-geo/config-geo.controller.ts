@@ -3,13 +3,14 @@ import {
   Controller,
   Get,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Query,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { CorridorStatus, UserRole } from '@prisma/client';
+import { UserRole } from '@prisma/client';
 import {
   createAgencySchema,
   createCorridorSchema,
@@ -59,11 +60,11 @@ export class ConfigGeoController {
   @Roles(UserRole.OWNER)
   @Patch('countries/:id/status')
   toggleCountry(
-    @Param('id') id: string,
-    @Body('isActive') isActive: boolean,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.service.toggleCountry(id, Boolean(isActive), user);
+    return this.service.toggleCountry(id, body, user);
   }
 
   @Get('agencies')
@@ -101,15 +102,8 @@ export class ConfigGeoController {
   @Roles(UserRole.OWNER)
   @Patch('payment-methods/:id')
   updatePaymentMethod(
-    @Param('id') id: string,
-    @Body()
-    body: {
-      name?: string;
-      isActive?: boolean;
-      alwaysRequireProof?: boolean;
-      proofThresholdMinor?: string;
-      providerName?: string;
-    },
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.service.updatePaymentMethod(id, body, user);
@@ -129,24 +123,18 @@ export class ConfigGeoController {
   @Roles(UserRole.OWNER)
   @Post('corridors/:id/rate')
   updateRate(
-    @Param('id') id: string,
-    @Body('rate') rate: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.service.updateCorridorRate(id, rate, user);
+    return this.service.updateCorridorRate(id, body, user);
   }
 
   @Roles(UserRole.OWNER)
   @Post('corridors/:id/fees')
   updateFees(
-    @Param('id') id: string,
-    @Body()
-    body: {
-      feeFixedOriginMinor: string;
-      feePercentBps: number;
-      commissionFixedOriginMinor: string;
-      commissionPercentBps: number;
-    },
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.service.updateCorridorFees(id, body, user);
@@ -155,11 +143,11 @@ export class ConfigGeoController {
   @Roles(UserRole.OWNER)
   @Patch('corridors/:id/status')
   updateCorridorStatus(
-    @Param('id') id: string,
-    @Body('status') status: CorridorStatus,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.service.updateCorridorStatus(id, status, user);
+    return this.service.updateCorridorStatus(id, body, user);
   }
 
   @Roles(UserRole.OWNER)
@@ -170,21 +158,7 @@ export class ConfigGeoController {
 
   @Roles(UserRole.OWNER)
   @Post('limits')
-  createLimit(
-    @Body()
-    body: {
-      countryId?: string;
-      currencyCode?: string;
-      paymentMethodId?: string;
-      agencyId?: string;
-      operatorId?: string;
-      maxPerLiquidityTransferMinor?: string;
-      maxLiquidityTransfersPerDay?: number;
-      maxLiquidityBalanceMinor?: string;
-      confirmationDelayMinutes?: number;
-    },
-    @CurrentUser() user: AuthenticatedUser,
-  ) {
+  createLimit(@Body() body: unknown, @CurrentUser() user: AuthenticatedUser) {
     return this.service.upsertLimit(body, user);
   }
 }

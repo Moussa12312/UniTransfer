@@ -35,6 +35,12 @@ interface QuoteRes {
   totalPaidOriginMinor: string;
   exchangeRate: string;
   netPayoutDestinationMinor: string;
+  quoteToken: string;
+  quoteExpiresAt: string;
+}
+
+function generateIdemKey(): string {
+  return typeof crypto !== 'undefined' ? crypto.randomUUID() : `trf-${Date.now()}`;
 }
 
 export default function NewTransferPage() {
@@ -49,10 +55,10 @@ export default function NewTransferPage() {
   const [benefFirstName, setBenefFirstName] = useState('');
   const [benefLastName, setBenefLastName] = useState('');
   const [benefPhone, setBenefPhone] = useState('');
+  const [benefIdType, setBenefIdType] = useState('');
+  const [benefIdNumber, setBenefIdNumber] = useState('');
   const [confirmFunds, setConfirmFunds] = useState(false);
-  const [idempotencyKey] = useState(() =>
-    typeof crypto !== 'undefined' ? crypto.randomUUID() : `trf-${Date.now()}`,
-  );
+  const [idempotencyKey, setIdempotencyKey] = useState<string>(generateIdemKey);
 
   const { data: corridors = [] } = useQuery({
     queryKey: ['corridors-operator'],
@@ -107,8 +113,8 @@ export default function NewTransferPage() {
 
   const createMutation = useMutation({
     mutationFn: () => {
-      if (!selectedCorridor || !originCurrency) {
-        throw new Error('Corridor invalide');
+      if (!selectedCorridor || !originCurrency || !quoteMutation.data) {
+        throw new Error('Veuillez calculer le devis avant de valider le transfert');
       }
       const minor = majorToMinor(amountMajor, originCurrency.decimals).toString();
       return apiFetch<{ id: string; reference: string; status: string }>('/transfers', {
@@ -119,6 +125,7 @@ export default function NewTransferPage() {
           principalOriginMinor: minor,
           originPaymentMethodId,
           withdrawalMode,
+          quoteToken: quoteMutation.data.quoteToken,
           sender: {
             firstName: senderFirstName,
             lastName: senderLastName,
@@ -128,10 +135,15 @@ export default function NewTransferPage() {
             firstName: benefFirstName,
             lastName: benefLastName,
             phone: benefPhone,
+            ...(benefIdType.trim() ? { idType: benefIdType.trim() } : {}),
+            ...(benefIdNumber.trim() ? { idNumber: benefIdNumber.trim() } : {}),
           },
           confirmFundsReceived: confirmFunds,
         }),
       });
+    },
+    onSuccess: () => {
+      setIdempotencyKey(generateIdemKey());
     },
   });
 
@@ -217,7 +229,12 @@ export default function NewTransferPage() {
                   type="text"
                   required
                   value={amountMajor}
-                  onChange={(e) => setAmountMajor(e.target.value)}
+                  onChange={(e) => {
+                    setAmountMajor(e.target.value);
+                    quoteMutation.reset();
+                    setConfirmFunds(false);
+                    setIdempotencyKey(generateIdemKey());
+                  }}
                   placeholder={originCurrency?.decimals === 0 ? 'ex: 100000' : 'ex: 150.00'}
                   className="flex-1 min-w-0 rounded-xl border border-slate-300 px-3 py-2.5 text-sm"
                 />
@@ -322,6 +339,25 @@ export default function NewTransferPage() {
                 className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
               />
             </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">
+              <select
+                value={benefIdType}
+                onChange={(e) => setBenefIdType(e.target.value)}
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm bg-white"
+              >
+                <option value="">Type de pièce bénéficiaire (optionnel)</option>
+                <option value="CNI">Carte Nationale d&apos;Identité (CNI)</option>
+                <option value="PASSEPORT">Passeport</option>
+                <option value="NINA">Carte NINA / Biométrique</option>
+                <option value="PERMIS">Permis de conduire</option>
+              </select>
+              <input
+                placeholder="N° pièce bénéficiaire (vérifié au paiement)"
+                value={benefIdNumber}
+                onChange={(e) => setBenefIdNumber(e.target.value)}
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
           </div>
 
           <label className="flex items-start gap-2.5 p-3.5 rounded-xl bg-blue-50 border border-blue-200 cursor-pointer">
@@ -332,13 +368,25 @@ export default function NewTransferPage() {
               className="mt-1"
             />
             <span className="text-xs font-semibold text-[#0a2558]">
-              Je confirme avoir effectivement reçu les fonds de l&apos;expéditeur et vérifié le récapitulatif avec le client.
+              Je confirme avoir effectivement reçu les fonds de l&apos;expéditeur
+              {quoteMutation.data
+                ? ` (${formatMoneyDisplay(
+                    quoteMutation.data.totalPaidOriginMinor,
+                    quoteMutation.data.originCurrency.decimals,
+                    quoteMutation.data.originCurrency.symbol,
+                  )} pour ${formatMoneyDisplay(
+                    quoteMutation.data.netPayoutDestinationMinor,
+                    quoteMutation.data.destinationCurrency.decimals,
+                    quoteMutation.data.destinationCurrency.symbol,
+                  )} net au bénéficiaire)`
+                : ''}{' '}
+              et vérifié le récapitulatif avec le client.
             </span>
           </label>
 
           <button
             type="submit"
-            disabled={!confirmFunds || createMutation.isPending}
+            disabled={!quoteMutation.data || !confirmFunds || createMutation.isPending}
             className="w-full py-3 rounded-xl bg-gradient-to-r from-[#1a73f8] to-[#0f52d6] text-white font-bold text-sm shadow-md hover:opacity-95 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
           >
             <Send className="h-4 w-4" />

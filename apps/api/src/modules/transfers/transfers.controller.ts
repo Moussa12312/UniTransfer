@@ -4,13 +4,15 @@ import {
   Get,
   Headers,
   Param,
+  ParseUUIDPipe,
   Post,
   Query,
   Res,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { TransferStatus, UserRole, WithdrawalMode } from '@prisma/client';
+import { Throttle } from '@nestjs/throttler';
+import { TransferStatus, UserRole } from '@prisma/client';
 import { Response } from 'express';
 import {
   AuthenticatedUser,
@@ -19,6 +21,7 @@ import {
 import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { parseLimit } from '../../common/utils/pagination.util';
 import { TransfersService } from './transfers.service';
 
 @ApiTags('Transferts, Tickets & Paiements')
@@ -37,30 +40,7 @@ export class TransfersController {
 
   @Post()
   create(
-    @Body()
-    body: {
-      corridorId: string;
-      principalOriginMinor: string;
-      originPaymentMethodId: string;
-      plannedDestPaymentMethodId?: string;
-      withdrawalMode: WithdrawalMode;
-      sender: {
-        firstName: string;
-        lastName: string;
-        phone: string;
-        idType?: string;
-        idNumber?: string;
-      };
-      beneficiary: {
-        firstName: string;
-        lastName: string;
-        phone: string;
-        idType?: string;
-        idNumber?: string;
-      };
-      confirmFundsReceived: boolean;
-      notes?: string;
-    },
+    @Body() body: unknown,
     @CurrentUser() user: AuthenticatedUser,
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
@@ -81,19 +61,22 @@ export class TransfersController {
       status,
       corridorId,
       countryId,
-      limit: limit ? Number(limit) : undefined,
+      limit: parseLimit(limit, 50, 200),
     });
   }
 
   @Get(':id')
-  getOne(@Param('id') id: string, @CurrentUser() user: AuthenticatedUser) {
+  getOne(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
     return this.service.getTransferById(id, user);
   }
 
   @Roles(UserRole.OWNER)
   @Post(':id/mark-available')
   markAvailable(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body('reason') reason: string,
     @CurrentUser() user: AuthenticatedUser,
   ) {
@@ -108,7 +91,7 @@ export class TransfersController {
   @Roles(UserRole.OWNER)
   @Post(':id/review')
   putUnderReview(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body('reason') reason: string,
     @CurrentUser() user: AuthenticatedUser,
   ) {
@@ -123,7 +106,7 @@ export class TransfersController {
   @Roles(UserRole.OWNER)
   @Post(':id/cancel')
   cancel(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body('reason') reason: string,
     @CurrentUser() user: AuthenticatedUser,
   ) {
@@ -136,10 +119,14 @@ export class TransfersController {
   }
 
   @Post(':id/tickets')
-  issueTicket(@Param('id') id: string, @CurrentUser() user: AuthenticatedUser) {
+  issueTicket(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
     return this.service.issueTicket(id, user);
   }
 
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('tickets/validate')
   validateTicket(
     @Body('code') code: string,
@@ -150,18 +137,8 @@ export class TransfersController {
 
   @Post(':id/payout')
   payout(
-    @Param('id') id: string,
-    @Body()
-    body: {
-      paymentMethodId: string;
-      beneficiaryIdVerified: boolean;
-      beneficiaryIdType?: string;
-      beneficiaryIdNumber?: string;
-      proofReference?: string;
-      switchReason?: string;
-      beneficiaryConsentToSwitch?: boolean;
-      ticketCode?: string;
-    },
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
     @CurrentUser() user: AuthenticatedUser,
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
@@ -170,14 +147,14 @@ export class TransfersController {
 
   @Get(':id/receipt.pdf')
   async receiptPdf(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() user: AuthenticatedUser,
     @Res() res: Response,
   ) {
-    const buffer = await this.service.generateReceiptPdf(id, user);
+    const { buffer, filename } = await this.service.generateReceiptPdf(id, user);
     res.set({
       'Content-Type': 'application/pdf',
-      'Content-Disposition': `inline; filename="receipt-${id}.pdf"`,
+      'Content-Disposition': `inline; filename="${filename}"`,
       'Content-Length': buffer.length,
     });
     res.end(buffer);

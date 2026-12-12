@@ -10,9 +10,52 @@ import {
   UserRole,
   WithdrawalMode,
 } from '@prisma/client';
+import { z } from 'zod';
 import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { validateWithZod } from '../../common/utils/zod.util';
 import { AuditService } from '../audit/audit.service';
+
+const toggleCountrySchema = z.object({
+  isActive: z.boolean(),
+});
+
+const updatePaymentMethodSchema = z.object({
+  name: z.string().trim().min(2).max(100).optional(),
+  isActive: z.boolean().optional(),
+  alwaysRequireProof: z.boolean().optional(),
+  proofThresholdMinor: z.string().regex(/^\d+$/).optional(),
+  depositApprovalThresholdMinor: z.string().regex(/^\d+$/).optional(),
+  providerName: z.string().trim().max(80).nullable().optional(),
+});
+
+const updateRateSchema = z.object({
+  rate: z.string().regex(/^\d+(\.\d{1,8})?$/, 'Taux de change invalide'),
+  confirmLargeDelta: z.boolean().optional(),
+});
+
+const updateFeesSchema = z.object({
+  feeFixedOriginMinor: z.string().regex(/^\d+$/, 'Frais fixe invalide'),
+  feePercentBps: z.number().int().min(0).max(5000),
+  commissionFixedOriginMinor: z.string().regex(/^\d+$/, 'Commission fixe invalide'),
+  commissionPercentBps: z.number().int().min(0).max(5000),
+});
+
+const updateCorridorStatusSchema = z.object({
+  status: z.nativeEnum(CorridorStatus),
+});
+
+const upsertLimitSchema = z.object({
+  countryId: z.string().uuid().optional().nullable(),
+  currencyCode: z.string().trim().min(3).max(5).optional().nullable(),
+  paymentMethodId: z.string().uuid().optional().nullable(),
+  agencyId: z.string().uuid().optional().nullable(),
+  operatorId: z.string().uuid().optional().nullable(),
+  maxPerLiquidityTransferMinor: z.string().regex(/^\d+$/).optional().nullable(),
+  maxLiquidityTransfersPerDay: z.number().int().min(1).max(1000).optional().nullable(),
+  maxLiquidityBalanceMinor: z.string().regex(/^\d+$/).optional().nullable(),
+  confirmationDelayMinutes: z.number().int().min(5).max(1440).optional(),
+});
 
 @Injectable()
 export class ConfigGeoService {
@@ -103,7 +146,8 @@ export class ConfigGeoService {
     return country;
   }
 
-  async toggleCountry(id: string, isActive: boolean, actor: AuthenticatedUser) {
+  async toggleCountry(id: string, body: unknown, actor: AuthenticatedUser) {
+    const { isActive } = validateWithZod(toggleCountrySchema, body);
     const before = await this.prisma.country.findUnique({ where: { id } });
     if (!before) throw new NotFoundException('Pays introuvable');
     const updated = await this.prisma.country.update({
@@ -182,7 +226,10 @@ export class ConfigGeoService {
           paymentMethod: { include: { country: true, currency: true } },
         },
       });
-      return assignments.map((a) => a.paymentMethod);
+      return assignments.map((a) => {
+        const { configEncryptedJson: _cfg, ...safePm } = a.paymentMethod;
+        return safePm;
+      });
     }
 
     return this.prisma.paymentMethod.findMany({
@@ -242,15 +289,10 @@ export class ConfigGeoService {
 
   async updatePaymentMethod(
     id: string,
-    dto: {
-      name?: string;
-      isActive?: boolean;
-      alwaysRequireProof?: boolean;
-      proofThresholdMinor?: string;
-      providerName?: string;
-    },
+    rawDto: unknown,
     actor: AuthenticatedUser,
   ) {
+    const dto = validateWithZod(updatePaymentMethodSchema, rawDto);
     // Jamais de suppression physique : uniquement desactivation (Section 5.4 & 21.1)
     const before = await this.prisma.paymentMethod.findUnique({ where: { id } });
     if (!before) throw new NotFoundException('Moyen de paiement introuvable');
@@ -265,6 +307,13 @@ export class ConfigGeoService {
           : {}),
         ...(dto.proofThresholdMinor !== undefined
           ? { proofThresholdMinor: BigInt(dto.proofThresholdMinor) }
+          : {}),
+        ...(dto.depositApprovalThresholdMinor !== undefined
+          ? {
+              depositApprovalThresholdMinor: BigInt(
+                dto.depositApprovalThresholdMinor,
+              ),
+            }
           : {}),
         ...(dto.providerName !== undefined ? { providerName: dto.providerName } : {}),
       },
@@ -401,10 +450,12 @@ export class ConfigGeoService {
 
   async updateCorridorRate(
     corridorId: string,
-    rate: string,
+    rawDto: unknown,
     actor: AuthenticatedUser,
   ) {
-    if (!/^\d+(\.\d{1,8})?$/.test(rate) || Number(rate) <= 0) {
+    const { rate, confirmLargeDelta } = validateWithZod(updateRateSchema, rawDto);
+    const numericRate = Number(rate);
+    if (!Number.isFinite(numericRate) || numericRate <= 0) {
       throw new BadRequestException('Taux de change invalide');
     }
     const corridor = await this.prisma.corridor.findUnique({
@@ -417,6 +468,20 @@ export class ConfigGeoService {
         where: { corridorId, isActive: true },
         orderBy: { effectiveFrom: 'desc' },
       });
+
+      // Garde anti-faute de frappe : variation > 50% requiert confirmLargeDelta=true (Audit H2)
+      if (previous && !confirmLargeDelta) {
+        const prevVal = Number(previous.rate.toString());
+        if (prevVal > 0) {
+          const deltaRatio = Math.abs(numericRate - prevVal) / prevVal;
+          if (deltaRatio > 0.5) {
+            throw new BadRequestException({
+              code: 'RATE_DELTA_TOO_LARGE',
+              message: `Variation de taux supérieure à 50% (${prevVal} → ${numericRate}). Confirmez explicitement avec confirmLargeDelta: true.`,
+            });
+          }
+        }
+      }
 
       await tx.exchangeRate.updateMany({
         where: { corridorId, isActive: true },
@@ -446,14 +511,10 @@ export class ConfigGeoService {
 
   async updateCorridorFees(
     corridorId: string,
-    dto: {
-      feeFixedOriginMinor: string;
-      feePercentBps: number;
-      commissionFixedOriginMinor: string;
-      commissionPercentBps: number;
-    },
+    rawDto: unknown,
     actor: AuthenticatedUser,
   ) {
+    const dto = validateWithZod(updateFeesSchema, rawDto);
     const corridor = await this.prisma.corridor.findUnique({
       where: { id: corridorId },
     });
@@ -500,9 +561,10 @@ export class ConfigGeoService {
 
   async updateCorridorStatus(
     corridorId: string,
-    status: CorridorStatus,
+    rawDto: unknown,
     actor: AuthenticatedUser,
   ) {
+    const { status } = validateWithZod(updateCorridorStatusSchema, rawDto);
     const before = await this.prisma.corridor.findUnique({
       where: { id: corridorId },
     });
@@ -532,20 +594,8 @@ export class ConfigGeoService {
     });
   }
 
-  async upsertLimit(
-    dto: {
-      countryId?: string;
-      currencyCode?: string;
-      paymentMethodId?: string;
-      agencyId?: string;
-      operatorId?: string;
-      maxPerLiquidityTransferMinor?: string;
-      maxLiquidityTransfersPerDay?: number;
-      maxLiquidityBalanceMinor?: string;
-      confirmationDelayMinutes?: number;
-    },
-    actor: AuthenticatedUser,
-  ) {
+  async upsertLimit(rawDto: unknown, actor: AuthenticatedUser) {
+    const dto = validateWithZod(upsertLimitSchema, rawDto);
     const created = await this.prisma.operationalLimit.create({
       data: {
         countryId: dto.countryId ?? null,

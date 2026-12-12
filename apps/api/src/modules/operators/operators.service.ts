@@ -6,10 +6,30 @@ import {
 } from '@nestjs/common';
 import { AccountStatus, UserRole } from '@prisma/client';
 import * as argon2 from 'argon2';
+import { z } from 'zod';
 import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { parseLimit } from '../../common/utils/pagination.util';
 import { generateReference } from '../../common/utils/reference.util';
+import { validateWithZod } from '../../common/utils/zod.util';
 import { AuditService } from '../audit/audit.service';
+
+const resetOperatorPasswordSchema = z.object({
+  newPassword: z
+    .string()
+    .min(10, 'Le nouveau mot de passe doit contenir au moins 10 caractères')
+    .max(128),
+  reason: z.string().trim().max(250).optional(),
+});
+
+const unlockOperatorSchema = z.object({
+  reason: z.string().trim().min(3, 'Un motif est requis (3 caractères min.)').max(250),
+});
+
+const updateStatusSchema = z.object({
+  status: z.nativeEnum(AccountStatus),
+  reason: z.string().trim().max(250).optional(),
+});
 
 @Injectable()
 export class OperatorsService {
@@ -39,6 +59,9 @@ export class OperatorsService {
         phone: true,
         role: true,
         status: true,
+        failedLoginAttempts: true,
+        lockedUntil: true,
+        mfaEnabled: true,
         liquidityBlocked: true,
         liquidityBlockReason: true,
         lastLoginAt: true,
@@ -189,10 +212,10 @@ export class OperatorsService {
 
   async updateStatus(
     id: string,
-    status: AccountStatus,
-    reason: string | undefined,
+    body: unknown,
     actor: AuthenticatedUser,
   ) {
+    const { status, reason } = validateWithZod(updateStatusSchema, body);
     const before = await this.prisma.user.findUnique({ where: { id } });
     if (!before || before.role !== UserRole.OPERATOR) {
       throw new NotFoundException('Opérateur introuvable');
@@ -220,6 +243,112 @@ export class OperatorsService {
         },
         tx,
       );
+      return u;
+    });
+
+    const { passwordHash: _p, mfaSecretEncrypted: _m, ...safe } = updated;
+    return safe;
+  }
+
+  /**
+   * Reinitialisation du mot de passe d'un operateur par le proprietaire (Audit H4).
+   * Revoque toutes les sessions actives et debloque le compte si verrouille.
+   */
+  async resetOperatorPassword(
+    id: string,
+    body: unknown,
+    actor: AuthenticatedUser,
+  ) {
+    const dto = validateWithZod(resetOperatorPasswordSchema, body);
+    const target = await this.prisma.user.findUnique({ where: { id } });
+    if (!target || target.role !== UserRole.OPERATOR) {
+      throw new NotFoundException('Opérateur introuvable');
+    }
+
+    const passwordHash = await argon2.hash(dto.newPassword, { type: argon2.argon2id });
+    const now = new Date();
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const u = await tx.user.update({
+        where: { id },
+        data: {
+          passwordHash,
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+        },
+      });
+
+      await tx.userSession.updateMany({
+        where: { userId: id, revokedAt: null },
+        data: { revokedAt: now },
+      });
+
+      await this.audit.log(
+        {
+          actorId: actor.id,
+          actorRole: actor.role,
+          action: 'OPERATOR_PASSWORD_RESET',
+          entityType: 'User',
+          entityId: id,
+          afterJson: { sessionsRevoked: true, unlocked: true },
+          reason: dto.reason ?? 'Réinitialisation mot de passe par le propriétaire',
+        },
+        tx,
+      );
+
+      return u;
+    });
+
+    const { passwordHash: _p, mfaSecretEncrypted: _m, ...safe } = updated;
+    return safe;
+  }
+
+  /**
+   * Deverrouillage explicite d'un compte operateur apres tentatives echouees (Audit H4).
+   */
+  async unlockOperator(
+    id: string,
+    body: unknown,
+    actor: AuthenticatedUser,
+  ) {
+    const dto = validateWithZod(unlockOperatorSchema, body);
+    const target = await this.prisma.user.findUnique({ where: { id } });
+    if (!target || target.role !== UserRole.OPERATOR) {
+      throw new NotFoundException('Opérateur introuvable');
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const u = await tx.user.update({
+        where: { id },
+        data: {
+          status: AccountStatus.ACTIVE,
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+        },
+      });
+
+      await this.audit.log(
+        {
+          actorId: actor.id,
+          actorRole: actor.role,
+          action: 'OPERATOR_UNLOCKED',
+          entityType: 'User',
+          entityId: id,
+          beforeJson: {
+            status: target.status,
+            failedLoginAttempts: target.failedLoginAttempts,
+            lockedUntil: target.lockedUntil,
+          },
+          afterJson: {
+            status: u.status,
+            failedLoginAttempts: 0,
+            lockedUntil: null,
+          },
+          reason: dto.reason,
+        },
+        tx,
+      );
+
       return u;
     });
 
@@ -272,7 +401,7 @@ export class OperatorsService {
     agencyId?: string;
     limit?: number;
   }) {
-    const take = Math.min(Math.max(filters?.limit ?? 50, 1), 200);
+    const take = parseLimit(filters?.limit, 50, 200);
     return this.prisma.auditLog.findMany({
       where: {
         actorRole: UserRole.OPERATOR,

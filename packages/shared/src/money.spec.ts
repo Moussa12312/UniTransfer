@@ -9,10 +9,16 @@ import {
 describe('Exact Money Arithmetic (Zero Float)', () => {
   it('converts major units to minor BigInt without float drift', () => {
     expect(majorToMinor('100.55', 2)).toBe(10055n);
+    expect(majorToMinor('150,50', 2)).toBe(15050n);
     expect(majorToMinor('0.10', 2) + majorToMinor('0.20', 2)).toBe(30n);
     expect(majorToMinor('2850000', 0)).toBe(2_850_000n);
     expect(minorToMajorString(10055n, 2)).toBe('100.55');
     expect(minorToMajorString(2_850_000n, 0)).toBe('2850000');
+  });
+
+  it('M1: rejects excess fractional digits instead of silently truncating', () => {
+    expect(() => majorToMinor('150.999', 2)).toThrow();
+    expect(() => majorToMinor('1000.5', 0)).toThrow();
   });
 
   it('formats money cleanly for display', () => {

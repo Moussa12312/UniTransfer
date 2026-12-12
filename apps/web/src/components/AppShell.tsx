@@ -49,7 +49,8 @@ export function AppShell({
     queryFn: () =>
       apiFetch<{ unreadCount: number }>('/notifications?limit=1'),
     enabled: Boolean(user) && !isOffline,
-    refetchInterval: 10_000,
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
   });
 

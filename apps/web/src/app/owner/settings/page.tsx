@@ -2,12 +2,23 @@
 
 import React, { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeftRight, Building2, Globe, PlusCircle } from 'lucide-react';
+import { ArrowLeftRight, Building2, Globe, PlusCircle, ShieldCheck } from 'lucide-react';
 import { AppShell } from '@/components/AppShell';
+import { useAuth } from '@/components/providers';
 import { ApiError, apiFetch } from '@/lib/api';
 
 export default function OwnerSettingsPage() {
   const qc = useQueryClient();
+  const { user, refreshUser } = useAuth();
+
+  // MFA TOTP Proprietaire (Audit H4)
+  const [mfaSetupData, setMfaSetupData] = useState<{
+    secret: string;
+    qrDataUrl: string;
+  } | null>(null);
+  const [mfaVerifyCode, setMfaVerifyCode] = useState('');
+  const [mfaDisablePwd, setMfaDisablePwd] = useState('');
+  const [mfaMessage, setMfaMessage] = useState<string | null>(null);
 
   // Formulaire nouveau moyen de paiement dynamique (Section 5.4)
   const [pmCode, setPmCode] = useState('');
@@ -222,9 +233,161 @@ export default function OwnerSettingsPage() {
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['settings-corridors'] }),
   });
 
+  const setupMfa = useMutation({
+    mutationFn: () =>
+      apiFetch<{ secret: string; qrDataUrl: string }>('/auth/mfa/setup', {
+        method: 'POST',
+      }),
+    onSuccess: (data) => {
+      setMfaSetupData(data);
+      setMfaMessage(null);
+    },
+  });
+
+  const enableMfa = useMutation({
+    mutationFn: () =>
+      apiFetch<{ mfaEnabled: boolean }>('/auth/mfa/enable', {
+        method: 'POST',
+        body: JSON.stringify({ code: mfaVerifyCode.trim() }),
+      }),
+    onSuccess: async () => {
+      setMfaSetupData(null);
+      setMfaVerifyCode('');
+      setMfaMessage('Double authentification (MFA TOTP) activée avec succès.');
+      await refreshUser();
+    },
+  });
+
+  const disableMfa = useMutation({
+    mutationFn: () =>
+      apiFetch<{ mfaEnabled: boolean }>('/auth/mfa/disable', {
+        method: 'POST',
+        body: JSON.stringify({ password: mfaDisablePwd }),
+      }),
+    onSuccess: async () => {
+      setMfaDisablePwd('');
+      setMfaMessage('Double authentification désactivée.');
+      await refreshUser();
+    },
+  });
+
   return (
     <AppShell requiredRole="OWNER" title="Paramètres dynamiques" showBackToHome>
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Securite MFA Proprietaire (TOTP — Audit H4) */}
+        <section className="lg:col-span-2 bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <div className="flex items-center gap-2 font-bold text-[#0a2558]">
+              <ShieldCheck className="h-5 w-5 text-[#1d64f2]" />
+              Sécurité du compte — Double authentification (MFA TOTP)
+            </div>
+            <span
+              className={`px-3 py-1 rounded-full text-xs font-bold ${
+                user?.mfaEnabled
+                  ? 'bg-emerald-100 text-emerald-800'
+                  : 'bg-amber-100 text-amber-800'
+              }`}
+            >
+              {user?.mfaEnabled ? 'MFA Active' : 'MFA Inactive (recommandée)'}
+            </span>
+          </div>
+
+          {mfaMessage && (
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">
+              {mfaMessage}
+            </div>
+          )}
+          {(setupMfa.error || enableMfa.error || disableMfa.error) && (
+            <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
+              {((setupMfa.error || enableMfa.error || disableMfa.error) as ApiError).message}
+            </div>
+          )}
+
+          {!user?.mfaEnabled ? (
+            !mfaSetupData ? (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50 p-4 rounded-xl">
+                <p className="text-xs text-slate-600">
+                  Protégez l&apos;accès Propriétaire avec une application d&apos;authentification (Google Authenticator, Apple Passwords, Authy).
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setupMfa.mutate()}
+                  disabled={setupMfa.isPending}
+                  className="px-4 py-2 rounded-xl bg-[#0a2558] text-white text-xs font-bold shrink-0 cursor-pointer disabled:opacity-50"
+                >
+                  {setupMfa.isPending ? 'Génération...' : 'Configurer MFA (QR Code)'}
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-center bg-slate-50 p-4 rounded-xl">
+                <div className="flex flex-col items-center gap-2">
+                  <img
+                    src={mfaSetupData.qrDataUrl}
+                    alt="QR Code MFA TOTP"
+                    className="w-40 h-40 rounded-xl border border-slate-200 bg-white p-2"
+                  />
+                  <div className="text-[11px] text-slate-500 text-center">
+                    Clé manuelle :{' '}
+                    <span className="font-mono font-bold text-slate-800 break-all">
+                      {mfaSetupData.secret}
+                    </span>
+                  </div>
+                </div>
+                <div className="space-y-3">
+                  <p className="text-xs text-slate-700">
+                    Scannez ce QR code puis saisissez le code à 6 chiffres généré pour activer définitivement la MFA.
+                  </p>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    placeholder="Code à 6 chiffres (ex: 123456)"
+                    value={mfaVerifyCode}
+                    onChange={(e) =>
+                      setMfaVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                    }
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 font-mono text-sm tracking-widest"
+                  />
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={mfaVerifyCode.length !== 6 || enableMfa.isPending}
+                      onClick={() => enableMfa.mutate()}
+                      className="flex-1 py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                    >
+                      Activer la MFA
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMfaSetupData(null)}
+                      className="px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs font-semibold text-slate-600 cursor-pointer"
+                    >
+                      Annuler
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )
+          ) : (
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 bg-slate-50 p-4 rounded-xl">
+              <input
+                type="password"
+                placeholder="Mot de passe actuel pour désactiver la MFA"
+                value={mfaDisablePwd}
+                onChange={(e) => setMfaDisablePwd(e.target.value)}
+                className="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+              />
+              <button
+                type="button"
+                disabled={!mfaDisablePwd || disableMfa.isPending}
+                onClick={() => disableMfa.mutate()}
+                className="px-4 py-2 rounded-xl bg-red-600 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+              >
+                Désactiver la MFA
+              </button>
+            </div>
+          )}
+        </section>
         {/* Agences */}
         <section className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
           <div className="flex items-center gap-2 font-bold text-[#0a2558]">

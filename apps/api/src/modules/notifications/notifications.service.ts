@@ -1,4 +1,10 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  OnModuleInit,
+} from '@nestjs/common';
 import {
   AccountStatus,
   DeliveryStatus,
@@ -16,6 +22,38 @@ export interface PushPayload {
   body: string;
   url?: string;
   tag?: string;
+}
+
+// Liste blanche stricte anti-SSRF pour les endpoints Web Push (H6)
+const ALLOWED_PUSH_HOSTS: RegExp[] = [
+  /^fcm\.googleapis\.com$/i,
+  /^android\.googleapis\.com$/i,
+  /^updates\.push\.services\.mozilla\.com$/i,
+  /^push\.services\.mozilla\.com$/i,
+  /\.push\.apple\.com$/i,
+  /\.notify\.windows\.com$/i,
+];
+
+export function assertAllowedPushEndpoint(raw: string): string {
+  const trimmed = String(raw ?? '').trim();
+  if (trimmed.length < 16 || trimmed.length > 600) {
+    throw new BadRequestException('Endpoint Web Push invalide');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new BadRequestException('URL Web Push malformée');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new BadRequestException('Seul HTTPS est autorisé pour Web Push');
+  }
+  if (!ALLOWED_PUSH_HOSTS.some((re) => re.test(parsed.hostname))) {
+    throw new BadRequestException(
+      'Fournisseur Web Push non autorisé (protection SSRF)',
+    );
+  }
+  return trimmed;
 }
 
 @Injectable()
@@ -47,17 +85,27 @@ export class NotificationsService implements OnModuleInit {
     sub: { endpoint: string; keys: { p256dh: string; auth: string } },
     userAgent?: string,
   ) {
+    const endpoint = assertAllowedPushEndpoint(sub.endpoint);
+
+    const existing = await this.prisma.pushSubscription.findUnique({
+      where: { endpoint },
+    });
+    if (existing && existing.userId !== userId) {
+      throw new ForbiddenException(
+        'Cet abonnement appareil appartient déjà à un autre compte',
+      );
+    }
+
     return this.prisma.pushSubscription.upsert({
-      where: { endpoint: sub.endpoint },
+      where: { endpoint },
       update: {
-        userId,
         p256dh: sub.keys.p256dh,
         auth: sub.keys.auth,
         userAgent: userAgent ?? null,
       },
       create: {
         userId,
-        endpoint: sub.endpoint,
+        endpoint,
         p256dh: sub.keys.p256dh,
         auth: sub.keys.auth,
         userAgent: userAgent ?? null,
@@ -73,55 +121,71 @@ export class NotificationsService implements OnModuleInit {
   }
 
   /**
-   * Envoi Web Push asynchrone hors de l'app (iOS PWA, Android Chrome, Desktop).
-   * Minimise les donnees sensibles sur ecran verrouille (Section 12.6).
+   * Envoi Web Push post-commit securise (H6) :
+   * - Attend le prochain tour + verifie que la notification existe bien en base (evite faux push sur rollback).
+   * - Corps neutre sur ecran verrouille (Section 12.6 : aucune PII ni montant detaille).
+   * - Timeout reseau strict (5s).
    */
-  private dispatchPushAsync(userIds: string[], payload: PushPayload) {
+  private schedulePostCommitPush(
+    userIds: string[],
+    payload: PushPayload,
+    verifyNotificationId?: string,
+  ) {
     if (!this.pushConfigured || userIds.length === 0) return;
 
-    void (async () => {
-      try {
-        const subs = await this.prisma.pushSubscription.findMany({
-          where: { userId: { in: userIds } },
-        });
-        if (subs.length === 0) return;
+    setTimeout(() => {
+      void (async () => {
+        try {
+          if (verifyNotificationId) {
+            const exists = await this.prisma.notification.findUnique({
+              where: { id: verifyNotificationId },
+              select: { id: true },
+            });
+            if (!exists) return; // Transaction annulee (rollback) -> ne rien envoyer
+          }
 
-        const bodyJson = JSON.stringify({
-          title: payload.title,
-          body: payload.body,
-          url: payload.url || '/',
-          tag: payload.tag || `ut-${Date.now()}`,
-        });
+          const subs = await this.prisma.pushSubscription.findMany({
+            where: { userId: { in: userIds } },
+          });
+          if (subs.length === 0) return;
 
-        await Promise.allSettled(
-          subs.map(async (s) => {
-            try {
-              await webpush.sendNotification(
-                {
-                  endpoint: s.endpoint,
-                  keys: { p256dh: s.p256dh, auth: s.auth },
-                },
-                bodyJson,
-                { TTL: 3600, urgency: 'high' },
-              );
-            } catch (err: unknown) {
-              const statusCode = (err as { statusCode?: number })?.statusCode;
-              if (statusCode === 404 || statusCode === 410) {
-                await this.prisma.pushSubscription
-                  .delete({ where: { id: s.id } })
-                  .catch(() => {});
-              } else {
-                this.logger.warn(
-                  `Échec Web Push (${statusCode ?? 'unknown'}) pour user ${s.userId}`,
+          const bodyJson = JSON.stringify({
+            title: payload.title,
+            body: payload.body,
+            url: payload.url || '/',
+            tag: payload.tag || `ut-${Date.now()}`,
+          });
+
+          await Promise.allSettled(
+            subs.map(async (s) => {
+              try {
+                await webpush.sendNotification(
+                  {
+                    endpoint: s.endpoint,
+                    keys: { p256dh: s.p256dh, auth: s.auth },
+                  },
+                  bodyJson,
+                  { TTL: 3600, urgency: 'high', timeout: 5000 },
                 );
+              } catch (err: unknown) {
+                const statusCode = (err as { statusCode?: number })?.statusCode;
+                if (statusCode === 404 || statusCode === 410) {
+                  await this.prisma.pushSubscription
+                    .delete({ where: { id: s.id } })
+                    .catch(() => {});
+                } else {
+                  this.logger.warn(
+                    `Échec Web Push (${statusCode ?? 'unknown'}) pour user ${s.userId}`,
+                  );
+                }
               }
-            }
-          }),
-        );
-      } catch (err) {
-        this.logger.error('Erreur dispatchPushAsync', err);
-      }
-    })();
+            }),
+          );
+        } catch (err) {
+          this.logger.error('Erreur schedulePostCommitPush', err);
+        }
+      })();
+    }, 250);
   }
 
   async sendTestPush(userId: string) {
@@ -169,11 +233,16 @@ export class NotificationsService implements OnModuleInit {
       },
     });
 
-    this.dispatchPushAsync([input.userId], {
-      title: input.title,
-      body: input.message,
-      url: input.targetUrl,
-    });
+    // Corps neutre sur ecran verrouille (Section 12.6 / H6)
+    this.schedulePostCommitPush(
+      [input.userId],
+      {
+        title: 'UniTransfer',
+        body: `${input.title} — Ouvrez l’application pour consulter les détails.`,
+        url: input.targetUrl,
+      },
+      created.id,
+    );
 
     return created;
   }
@@ -196,32 +265,43 @@ export class NotificationsService implements OnModuleInit {
     });
     if (owners.length === 0) return;
 
-    await client.notification.createMany({
-      data: owners.map((o) => ({
-        userId: o.id,
+    const first = await client.notification.create({
+      data: {
+        userId: owners[0].id,
         category: input.category,
         severity: input.severity ?? NotificationSeverity.INFO,
         title: input.title,
         message: input.message,
         targetUrl: input.targetUrl,
         metadata: input.metadata as Prisma.InputJsonValue | undefined,
-      })),
+      },
     });
 
-    this.dispatchPushAsync(
+    if (owners.length > 1) {
+      await client.notification.createMany({
+        data: owners.slice(1).map((o) => ({
+          userId: o.id,
+          category: input.category,
+          severity: input.severity ?? NotificationSeverity.INFO,
+          title: input.title,
+          message: input.message,
+          targetUrl: input.targetUrl,
+          metadata: input.metadata as Prisma.InputJsonValue | undefined,
+        })),
+      });
+    }
+
+    this.schedulePostCommitPush(
       owners.map((o) => o.id),
       {
-        title: input.title,
-        body: input.message,
+        title: 'UniTransfer — Supervision',
+        body: `${input.title} — Ouvrez l’application pour consulter.`,
         url: input.targetUrl,
       },
+      first.id,
     );
   }
 
-  /**
-   * Notifie tous les operateurs actifs d'un pays donne (ex: pays de destination d'un transfert).
-   * Met a jour instantanement leur cloche de notifications ET declenche un Web Push OS.
-   */
   async notifyCountryOperators(
     countryId: string,
     input: {
@@ -247,31 +327,43 @@ export class NotificationsService implements OnModuleInit {
     });
     if (operators.length === 0) return;
 
-    await client.notification.createMany({
-      data: operators.map((op) => ({
-        userId: op.id,
+    const first = await client.notification.create({
+      data: {
+        userId: operators[0].id,
         category: input.category,
         severity: input.severity ?? NotificationSeverity.INFO,
         title: input.title,
         message: input.message,
         targetUrl: input.targetUrl,
         metadata: input.metadata as Prisma.InputJsonValue | undefined,
-      })),
+      },
     });
 
-    this.dispatchPushAsync(
+    if (operators.length > 1) {
+      await client.notification.createMany({
+        data: operators.slice(1).map((op) => ({
+          userId: op.id,
+          category: input.category,
+          severity: input.severity ?? NotificationSeverity.INFO,
+          title: input.title,
+          message: input.message,
+          targetUrl: input.targetUrl,
+          metadata: input.metadata as Prisma.InputJsonValue | undefined,
+        })),
+      });
+    }
+
+    this.schedulePostCommitPush(
       operators.map((op) => op.id),
       {
-        title: input.title,
-        body: input.message,
+        title: 'UniTransfer — Nouvelle opération',
+        body: `${input.title} — Ouvrez l’application pour traiter.`,
         url: input.targetUrl,
       },
+      first.id,
     );
   }
 
-  /**
-   * Enregistrement trace des SMS (mode sandbox en dev, adaptateur fournisseur en prod).
-   */
   async logSmsNotification(
     input: {
       recipient: string;
@@ -288,7 +380,7 @@ export class NotificationsService implements OnModuleInit {
         recipient: input.recipient,
         templateCode: input.templateCode,
         payloadSummary: input.payloadSummary,
-        status: DeliveryStatus.SENT,
+        status: provider === 'sandbox' ? DeliveryStatus.SKIPPED : DeliveryStatus.SENT,
         providerRef: `${provider.toUpperCase()}-${Date.now()}`,
         attempts: 1,
       },
@@ -299,7 +391,8 @@ export class NotificationsService implements OnModuleInit {
     userId: string,
     filters?: { category?: NotificationCategory; unreadOnly?: boolean; limit?: number },
   ) {
-    const take = Math.min(Math.max(filters?.limit ?? 40, 1), 150);
+    const parsedLimit = Number.isFinite(filters?.limit) ? filters!.limit! : 40;
+    const take = Math.min(Math.max(parsedLimit, 1), 150);
     const [items, unreadCount] = await Promise.all([
       this.prisma.notification.findMany({
         where: {

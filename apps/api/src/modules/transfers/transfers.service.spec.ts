@@ -1,4 +1,4 @@
-import { ConflictException } from '@nestjs/common';
+import { ConflictException, UnprocessableEntityException } from '@nestjs/common';
 import {
   CashMovementType,
   TicketStatus,
@@ -210,6 +210,9 @@ describe('TransfersService — Non-régression C2, H1, H3 & anti-double paiement
     );
   });
 
+  const PM_UUID = '11111111-1111-4111-8111-111111111111';
+  const CORRIDOR_UUID = '22222222-2222-4222-8222-222222222222';
+
   it('H3: executePayout refuse un paiement sans ticket validé lorsque withdrawalMode === TICKET', async () => {
     const txMock = {
       $queryRaw: vi.fn().mockResolvedValue([{ id: 'trf-tkt' }]),
@@ -220,6 +223,7 @@ describe('TransfersService — Non-régression C2, H1, H3 & anti-double paiement
           withdrawalMode: WithdrawalMode.TICKET,
           payout: null,
           destinationCountryId: 'country-ml',
+          beneficiary: { idNumber: null },
         }),
       },
     };
@@ -236,7 +240,7 @@ describe('TransfersService — Non-régression C2, H1, H3 & anti-double paiement
     await expect(
       service.executePayout(
         'trf-tkt',
-        { paymentMethodId: 'pm-cash', beneficiaryIdVerified: true },
+        { paymentMethodId: PM_UUID, beneficiaryIdVerified: true },
         opActor,
       ),
     ).rejects.toThrow(ConflictException);
@@ -251,6 +255,7 @@ describe('TransfersService — Non-régression C2, H1, H3 & anti-double paiement
           status: TransferStatus.PAID,
           payout: { id: 'pay-existing' },
           destinationCountryId: 'country-ml',
+          beneficiary: { idNumber: null },
         }),
       },
     };
@@ -267,9 +272,84 @@ describe('TransfersService — Non-régression C2, H1, H3 & anti-double paiement
     await expect(
       service.executePayout(
         'trf-paid',
-        { paymentMethodId: 'pm-cash', beneficiaryIdVerified: true },
+        { paymentMethodId: PM_UUID, beneficiaryIdVerified: true },
         opActor,
       ),
     ).rejects.toThrow(ConflictException);
+  });
+
+  it('H3: executePayout bloque en 409 BENEFICIARY_ID_MISMATCH si le N° de pièce ne correspond pas', async () => {
+    const notifyOwners = vi.fn().mockResolvedValue(undefined);
+    const txMock = {
+      $queryRaw: vi.fn().mockResolvedValue([{ id: 'trf-id' }]),
+      transfer: {
+        findUniqueOrThrow: vi.fn().mockResolvedValue({
+          id: 'trf-id',
+          reference: 'UT-261212-ID01',
+          status: TransferStatus.AVAILABLE_FOR_PAYOUT,
+          withdrawalMode: WithdrawalMode.DIRECT,
+          payout: null,
+          destinationCountryId: 'country-ml',
+          beneficiary: { idNumber: 'CNI-998877' },
+        }),
+      },
+    };
+
+    const service = new TransfersService(
+      {
+        idempotencyKey: { findUnique: vi.fn().mockResolvedValue(null) },
+        $transaction: vi.fn((cb: (tx: unknown) => Promise<unknown>) => cb(txMock)),
+      } as never,
+      { log: vi.fn() } as never,
+      { notifyAllOwners: notifyOwners } as never,
+    );
+
+    await expect(
+      service.executePayout(
+        'trf-id',
+        {
+          paymentMethodId: PM_UUID,
+          beneficiaryIdVerified: true,
+          beneficiaryIdNumber: 'CNI-WRONG-11',
+        },
+        opActor,
+      ),
+    ).rejects.toThrow(ConflictException);
+    expect(notifyOwners).toHaveBeenCalled();
+  });
+
+  it('H7: rejette en 422 si une même clé idempotency est réutilisée avec un payload différent', async () => {
+    const service = new TransfersService(
+      {
+        idempotencyKey: {
+          findUnique: vi.fn().mockResolvedValue({
+            key: 'idem-123',
+            actorId: opActor.id,
+            endpoint: 'POST /transfers',
+            requestHash: 'different-sha256-hash',
+            responseBody: { id: 'old-trf' },
+            expiresAt: new Date(Date.now() + 3600_000),
+          }),
+        },
+      } as never,
+      { log: vi.fn() } as never,
+      {} as never,
+    );
+
+    await expect(
+      service.createTransfer(
+        {
+          corridorId: CORRIDOR_UUID,
+          principalOriginMinor: '10000',
+          originPaymentMethodId: PM_UUID,
+          withdrawalMode: WithdrawalMode.DIRECT,
+          sender: { firstName: 'Jean', lastName: 'Dupont', phone: '+33600000001' },
+          beneficiary: { firstName: 'Moussa', lastName: 'Keita', phone: '+22370000001' },
+          confirmFundsReceived: true,
+        },
+        opActor,
+        'idem-123',
+      ),
+    ).rejects.toThrow(UnprocessableEntityException);
   });
 });

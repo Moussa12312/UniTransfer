@@ -1,6 +1,5 @@
 import {
   BadRequestException,
-  ForbiddenException,
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -9,11 +8,40 @@ import { JwtService } from '@nestjs/jwt';
 import { AccountStatus } from '@prisma/client';
 import * as argon2 from 'argon2';
 import { createHash, randomBytes } from 'crypto';
+import * as QRCode from 'qrcode';
+import { z } from 'zod';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import {
+  buildOtpAuthUri,
+  decryptAesGcm,
+  encryptAesGcm,
+  generateTotpSecret,
+  verifyTotpCode,
+} from '../../common/utils/crypto.util';
+import { validateWithZod } from '../../common/utils/zod.util';
 import { AuditService } from '../audit/audit.service';
 
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCK_MINUTES = 15;
+const MAX_ABSOLUTE_SESSION_DAYS = 30;
+
+// Hash factice pre-calcule pour temps constant contre l'enumeration d'e-mails (H4)
+const DUMMY_ARGON2_HASH =
+  '$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHRzYWx0c2FsdA$K7F9w2h3t8x5y1z0a4b6c8d2e4f6g8h0i2j4k6l8m0n';
+
+const updateProfileSchema = z.object({
+  firstName: z.string().trim().min(2).max(80).optional(),
+  lastName: z.string().trim().min(2).max(80).optional(),
+  phone: z.string().trim().min(6).max(30).optional(),
+});
+
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1, 'Mot de passe actuel requis'),
+  newPassword: z
+    .string()
+    .min(10, 'Le nouveau mot de passe doit contenir au moins 10 caractères')
+    .max(128),
+});
 
 function hashToken(raw: string): string {
   return createHash('sha256').update(raw).digest('hex');
@@ -31,6 +59,7 @@ export class AuthService {
   async login(
     email: string,
     password: string,
+    mfaCode: string | undefined,
     meta: { ipAddress?: string; userAgent?: string },
   ) {
     const normalizedEmail = email.trim().toLowerCase();
@@ -46,43 +75,44 @@ export class AuthService {
       },
     });
 
+    // Anti-enumeration : temps constant et message unique (H4)
     if (!user) {
-      await this.prisma.securityEvent.create({
-        data: {
-          eventType: 'LOGIN_FAILED_UNKNOWN_EMAIL',
-          ipAddress: meta.ipAddress,
-          userAgent: meta.userAgent,
-          details: { email: normalizedEmail },
-        },
-      });
+      await argon2.verify(DUMMY_ARGON2_HASH, password).catch(() => false);
       throw new UnauthorizedException('Identifiants invalides');
     }
 
-    if (user.lockedUntil && user.lockedUntil > new Date()) {
-      throw new ForbiddenException(
-        'Compte temporairement verrouillé suite à plusieurs tentatives échouées. Réessayez plus tard.',
-      );
+    const now = new Date();
+    const isCurrentlyLocked = Boolean(user.lockedUntil && user.lockedUntil > now);
+
+    if (isCurrentlyLocked || user.status !== AccountStatus.ACTIVE) {
+      await argon2.verify(DUMMY_ARGON2_HASH, password).catch(() => false);
+      throw new UnauthorizedException('Identifiants invalides');
     }
 
-    if (user.status !== AccountStatus.ACTIVE) {
-      throw new ForbiddenException('Ce compte est suspendu, bloqué ou inactif.');
-    }
+    // Si un verrou precedent a expire, reinitialiser le compteur avant verification (H4)
+    const expiredLockReset = Boolean(user.lockedUntil && user.lockedUntil <= now);
 
     const valid = await argon2.verify(user.passwordHash, password);
     if (!valid) {
-      const nextAttempts = user.failedLoginAttempts + 1;
-      const lockedUntil =
-        nextAttempts >= MAX_FAILED_ATTEMPTS
-          ? new Date(Date.now() + LOCK_MINUTES * 60_000)
-          : null;
+      // Mise a jour atomique du compteur d'echecs (H4)
+      const updatedUser = expiredLockReset
+        ? await this.prisma.user.update({
+            where: { id: user.id },
+            data: { failedLoginAttempts: 1, lockedUntil: null },
+            select: { failedLoginAttempts: true },
+          })
+        : await this.prisma.user.update({
+            where: { id: user.id },
+            data: { failedLoginAttempts: { increment: 1 } },
+            select: { failedLoginAttempts: true },
+          });
 
-      await this.prisma.user.update({
-        where: { id: user.id },
-        data: {
-          failedLoginAttempts: nextAttempts,
-          lockedUntil,
-        },
-      });
+      if (updatedUser.failedLoginAttempts >= MAX_FAILED_ATTEMPTS) {
+        await this.prisma.user.update({
+          where: { id: user.id },
+          data: { lockedUntil: new Date(Date.now() + LOCK_MINUTES * 60_000) },
+        });
+      }
 
       await this.prisma.securityEvent.create({
         data: {
@@ -90,11 +120,28 @@ export class AuthService {
           eventType: 'LOGIN_FAILED_BAD_PASSWORD',
           ipAddress: meta.ipAddress,
           userAgent: meta.userAgent,
-          details: { attempts: nextAttempts, locked: Boolean(lockedUntil) },
+          details: { attempts: updatedUser.failedLoginAttempts },
         },
       });
 
       throw new UnauthorizedException('Identifiants invalides');
+    }
+
+    // Verification MFA TOTP si activee sur le compte (H4)
+    if (user.mfaEnabled && user.mfaSecretEncrypted) {
+      if (!mfaCode) {
+        throw new UnauthorizedException({
+          code: 'MFA_REQUIRED',
+          message: 'Code MFA à 6 chiffres requis',
+        });
+      }
+      const secret = decryptAesGcm(user.mfaSecretEncrypted);
+      if (!verifyTotpCode(secret, mfaCode)) {
+        throw new UnauthorizedException({
+          code: 'MFA_INVALID',
+          message: 'Code MFA invalide ou expiré',
+        });
+      }
     }
 
     const rawRefresh = randomBytes(48).toString('hex');
@@ -117,7 +164,7 @@ export class AuthService {
       data: {
         failedLoginAttempts: 0,
         lockedUntil: null,
-        lastLoginAt: new Date(),
+        lastLoginAt: now,
       },
     });
 
@@ -146,7 +193,7 @@ export class AuthService {
     meta: { ipAddress?: string; userAgent?: string },
   ) {
     if (!rawRefreshToken) {
-      throw new UnauthorizedException('Refresh token manquant');
+      throw new UnauthorizedException('Session invalide');
     }
 
     const tokenHash = hashToken(rawRefreshToken);
@@ -166,26 +213,38 @@ export class AuthService {
       },
     });
 
+    const now = new Date();
+    const absoluteDeadline = session
+      ? new Date(session.createdAt.getTime() + MAX_ABSOLUTE_SESSION_DAYS * 86_400_000)
+      : null;
+
     if (
       !session ||
       session.revokedAt !== null ||
-      session.expiresAt < new Date() ||
-      session.user.status !== AccountStatus.ACTIVE
+      session.expiresAt < now ||
+      (absoluteDeadline && now > absoluteDeadline) ||
+      session.user.status !== AccountStatus.ACTIVE ||
+      (session.user.lockedUntil && session.user.lockedUntil > now)
     ) {
-      throw new UnauthorizedException('Session invalide ou expirée');
+      throw new UnauthorizedException('Session expirée ou invalide');
     }
 
     const nextRefresh = randomBytes(48).toString('hex');
     const refreshDays = Number(this.config.get('JWT_REFRESH_TTL_DAYS') || 7);
-    const expiresAt = new Date(Date.now() + refreshDays * 86_400_000);
+    const nextExpiry = new Date(
+      Math.min(
+        Date.now() + refreshDays * 86_400_000,
+        absoluteDeadline!.getTime(),
+      ),
+    );
 
     await this.prisma.userSession.update({
       where: { id: session.id },
       data: {
         refreshTokenHash: hashToken(nextRefresh),
-        lastActivityAt: new Date(),
+        lastActivityAt: now,
         ipAddress: meta.ipAddress ?? session.ipAddress,
-        expiresAt,
+        expiresAt: nextExpiry,
       },
     });
 
@@ -201,6 +260,67 @@ export class AuthService {
       sessionId: session.id,
       user: this.formatSafeUser(session.user),
     };
+  }
+
+  // ---------------- MFA TOTP (H4) ----------------
+  async setupMfa(userId: string) {
+    const user = await this.prisma.user.findUniqueOrThrow({ where: { id: userId } });
+    const secret = generateTotpSecret();
+    const encrypted = encryptAesGcm(secret);
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: { mfaSecretEncrypted: encrypted },
+    });
+    const otpauthUri = buildOtpAuthUri(user.email, secret);
+    const qrDataUrl = await QRCode.toDataURL(otpauthUri);
+    return { secret, otpauthUri, qrDataUrl };
+  }
+
+  async enableMfa(userId: string, code: string) {
+    const user = await this.prisma.user.findUniqueOrThrow({ where: { id: userId } });
+    if (!user.mfaSecretEncrypted) {
+      throw new BadRequestException('Initialisez d’abord la configuration MFA');
+    }
+    const secret = decryptAesGcm(user.mfaSecretEncrypted);
+    if (!verifyTotpCode(secret, code)) {
+      throw new BadRequestException('Code MFA à 6 chiffres invalide');
+    }
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: { mfaEnabled: true },
+    });
+    await this.audit.log({
+      actorId: userId,
+      actorRole: user.role,
+      action: 'MFA_ENABLED',
+      entityType: 'User',
+      entityId: userId,
+    });
+    return { mfaEnabled: true };
+  }
+
+  async disableMfa(userId: string, password: string, code: string) {
+    const user = await this.prisma.user.findUniqueOrThrow({ where: { id: userId } });
+    const okPwd = await argon2.verify(user.passwordHash, String(password ?? ''));
+    if (!okPwd) throw new BadRequestException('Mot de passe invalide');
+    if (user.mfaSecretEncrypted) {
+      const secret = decryptAesGcm(user.mfaSecretEncrypted);
+      if (!verifyTotpCode(secret, code)) {
+        throw new BadRequestException('Code MFA invalide');
+      }
+    }
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: { mfaEnabled: false, mfaSecretEncrypted: null },
+    });
+    await this.audit.log({
+      actorId: userId,
+      actorRole: user.role,
+      action: 'MFA_DISABLED',
+      entityType: 'User',
+      entityId: userId,
+    });
+    return { mfaEnabled: false };
   }
 
   async logout(userId: string, sessionId: string) {
@@ -233,11 +353,8 @@ export class AuthService {
     return this.formatSafeUser(user);
   }
 
-  async updatePersonalProfile(
-    userId: string,
-    data: { firstName?: string; lastName?: string; phone?: string },
-  ) {
-    // L'operateur ne peut jamais modifier son role, pays, agence ou statut (Section 4.2 & 12.7)
+  async updatePersonalProfile(userId: string, rawData: unknown) {
+    const data = validateWithZod(updateProfileSchema, rawData);
     const before = await this.prisma.user.findUnique({
       where: { id: userId },
       select: { firstName: true, lastName: true, phone: true, role: true },
@@ -245,9 +362,9 @@ export class AuthService {
     const updated = await this.prisma.user.update({
       where: { id: userId },
       data: {
-        ...(data.firstName ? { firstName: data.firstName.trim() } : {}),
-        ...(data.lastName ? { lastName: data.lastName.trim() } : {}),
-        ...(data.phone !== undefined ? { phone: data.phone.trim() } : {}),
+        ...(data.firstName ? { firstName: data.firstName } : {}),
+        ...(data.lastName ? { lastName: data.lastName } : {}),
+        ...(data.phone !== undefined ? { phone: data.phone } : {}),
       },
       include: { country: true, agency: true },
     });
@@ -270,23 +387,18 @@ export class AuthService {
   async changePassword(
     userId: string,
     currentSessionId: string,
-    currentPassword: string,
-    newPassword: string,
+    rawBody: unknown,
   ) {
-    if (newPassword.length < 10) {
-      throw new BadRequestException(
-        'Le nouveau mot de passe doit contenir au moins 10 caractères',
-      );
-    }
+    const dto = validateWithZod(changePasswordSchema, rawBody);
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!user) throw new UnauthorizedException();
 
-    const ok = await argon2.verify(user.passwordHash, currentPassword);
+    const ok = await argon2.verify(user.passwordHash, dto.currentPassword);
     if (!ok) {
       throw new BadRequestException('Mot de passe actuel incorrect');
     }
 
-    const newHash = await argon2.hash(newPassword, { type: argon2.argon2id });
+    const newHash = await argon2.hash(dto.newPassword, { type: argon2.argon2id });
     await this.prisma.$transaction([
       this.prisma.user.update({
         where: { id: userId },

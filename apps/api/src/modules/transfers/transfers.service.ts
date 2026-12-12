@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import {
   CashMovementType,
@@ -25,14 +26,72 @@ import {
 } from '@unitransfer/shared';
 import PDFDocument from 'pdfkit';
 import * as QRCode from 'qrcode';
+import { z } from 'zod';
 import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import {
+  sha256Hex,
+  signQuoteToken,
+  verifyQuoteToken,
+} from '../../common/utils/crypto.util';
+import { parseLimit } from '../../common/utils/pagination.util';
 import {
   generateReference,
   generateTicketCode,
 } from '../../common/utils/reference.util';
+import { validateWithZod } from '../../common/utils/zod.util';
 import { AuditService } from '../audit/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
+
+const QUOTE_TTL_MS = 5 * 60_000;
+
+const partySchema = z.object({
+  firstName: z.string().trim().min(1, 'Prénom requis').max(80),
+  lastName: z.string().trim().min(1, 'Nom requis').max(80),
+  phone: z.string().trim().min(5, 'Téléphone requis').max(30),
+  idType: z.string().trim().max(40).optional(),
+  idNumber: z.string().trim().max(60).optional(),
+});
+
+const quoteRequestSchema = z.object({
+  corridorId: z.string().uuid('Corridor invalide'),
+  principalOriginMinor: z.string().regex(/^\d+$/, 'Montant en unités mineures invalide'),
+});
+
+const createTransferSchema = z.object({
+  corridorId: z.string().uuid('Corridor invalide'),
+  principalOriginMinor: z.string().regex(/^\d+$/, 'Montant invalide'),
+  originPaymentMethodId: z.string().uuid('Moyen de paiement invalide'),
+  plannedDestPaymentMethodId: z.string().uuid().optional().nullable(),
+  withdrawalMode: z.nativeEnum(WithdrawalMode),
+  sender: partySchema,
+  beneficiary: partySchema,
+  confirmFundsReceived: z.boolean(),
+  notes: z.string().trim().max(500).optional(),
+  quoteToken: z.string().min(10).max(2048).optional(),
+});
+
+const executePayoutSchema = z.object({
+  paymentMethodId: z.string().uuid('Moyen de paiement invalide'),
+  beneficiaryIdVerified: z.boolean(),
+  beneficiaryIdType: z.string().trim().max(40).optional(),
+  beneficiaryIdNumber: z.string().trim().max(60).optional(),
+  proofReference: z.string().trim().max(120).optional(),
+  switchReason: z.string().trim().max(250).optional(),
+  beneficiaryConsentToSwitch: z.boolean().optional(),
+  ticketCode: z.string().trim().max(40).optional(),
+});
+
+function normalizeIdNumber(value: string): string {
+  return value.replace(/[\s-]+/g, '').toUpperCase();
+}
+
+function maskIdNumber(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (trimmed.length <= 4) return '****';
+  return `${'*'.repeat(Math.min(trimmed.length - 4, 8))}${trimmed.slice(-4)}`;
+}
 
 @Injectable()
 export class TransfersService {
@@ -42,7 +101,12 @@ export class TransfersService {
     private readonly notifications: NotificationsService,
   ) {}
 
-  async quote(corridorId: string, principalOriginMinorStr: string) {
+  async quote(corridorIdInput: string, principalOriginMinorInput: string) {
+    const { corridorId, principalOriginMinor: principalOriginMinorStr } =
+      validateWithZod(quoteRequestSchema, {
+        corridorId: corridorIdInput,
+        principalOriginMinor: principalOriginMinorInput,
+      });
     const corridor = await this.prisma.corridor.findUnique({
       where: { id: corridorId },
       include: {
@@ -103,6 +167,16 @@ export class TransfersService {
       commissionPercentBps: feeRec.commissionPercentBps,
     });
 
+    const quoteExpiresAt = new Date(Date.now() + QUOTE_TTL_MS);
+    const quoteToken = signQuoteToken({
+      corridorId: corridor.id,
+      principalOriginMinor: calc.principalOriginMinor.toString(),
+      rateVersionId: rateRec.id,
+      feeRuleVersionId: feeRec.id,
+      netPayoutDestinationMinor: calc.netPayoutDestinationMinor.toString(),
+      exp: quoteExpiresAt.getTime(),
+    });
+
     return {
       corridorId: corridor.id,
       corridorName: corridor.name,
@@ -111,37 +185,19 @@ export class TransfersService {
       rateVersionId: rateRec.id,
       feeRuleVersionId: feeRec.id,
       allowedWithdrawalModes: corridor.allowedWithdrawalModes,
+      quoteToken,
+      quoteExpiresAt: quoteExpiresAt.toISOString(),
       ...calc,
     };
   }
 
   async createTransfer(
-    dto: {
-      corridorId: string;
-      principalOriginMinor: string;
-      originPaymentMethodId: string;
-      plannedDestPaymentMethodId?: string;
-      withdrawalMode: WithdrawalMode;
-      sender: {
-        firstName: string;
-        lastName: string;
-        phone: string;
-        idType?: string;
-        idNumber?: string;
-      };
-      beneficiary: {
-        firstName: string;
-        lastName: string;
-        phone: string;
-        idType?: string;
-        idNumber?: string;
-      };
-      confirmFundsReceived: boolean;
-      notes?: string;
-    },
+    rawDto: unknown,
     actor: AuthenticatedUser,
     idempotencyKey?: string,
   ) {
+    const dto = validateWithZod(createTransferSchema, rawDto);
+
     if (!dto.confirmFundsReceived) {
       throw new BadRequestException(
         "L'opérateur doit confirmer la réception effective des fonds avant création",
@@ -153,16 +209,55 @@ export class TransfersService {
       );
     }
 
+    const endpoint = 'POST /transfers';
+    const requestHash = sha256Hex(JSON.stringify(dto));
+
     if (idempotencyKey) {
       const existingKey = await this.prisma.idempotencyKey.findUnique({
-        where: { key: idempotencyKey },
+        where: {
+          actorId_endpoint_key: {
+            actorId: actor.id,
+            endpoint,
+            key: idempotencyKey,
+          },
+        },
       });
-      if (existingKey?.responseBody) {
-        return existingKey.responseBody;
+      if (existingKey && existingKey.expiresAt > new Date()) {
+        if (existingKey.requestHash !== requestHash) {
+          throw new UnprocessableEntityException({
+            code: 'IDEMPOTENCY_KEY_CONFLICT',
+            message:
+              "Cette clé d'idempotence a déjà été utilisée avec des paramètres différents.",
+          });
+        }
+        if (existingKey.responseBody) {
+          return existingKey.responseBody;
+        }
       }
     }
 
     const quote = await this.quote(dto.corridorId, dto.principalOriginMinor);
+
+    // Verification cryptographique du devis signe (Audit H2)
+    if (dto.quoteToken) {
+      const verifiedQuote = verifyQuoteToken(dto.quoteToken);
+      const matches =
+        verifiedQuote !== null &&
+        verifiedQuote.corridorId === quote.corridorId &&
+        verifiedQuote.principalOriginMinor === quote.principalOriginMinor.toString() &&
+        verifiedQuote.rateVersionId === quote.rateVersionId &&
+        verifiedQuote.feeRuleVersionId === quote.feeRuleVersionId &&
+        verifiedQuote.netPayoutDestinationMinor ===
+          quote.netPayoutDestinationMinor.toString();
+
+      if (!matches) {
+        throw new ConflictException({
+          code: 'QUOTE_EXPIRED',
+          message:
+            'Le devis a expiré ou les conditions tarifaires ont changé. Veuillez recalculer le devis avant de valider.',
+        });
+      }
+    }
     const corridor = await this.prisma.corridor.findUniqueOrThrow({
       where: { id: dto.corridorId },
     });
@@ -419,18 +514,32 @@ export class TransfersService {
       );
 
       if (idempotencyKey) {
-        await tx.idempotencyKey.create({
-          data: {
+        const serializedBody = JSON.parse(
+          JSON.stringify(transfer, (_k, v) =>
+            typeof v === 'bigint' ? v.toString() : v,
+          ),
+        );
+        await tx.idempotencyKey.upsert({
+          where: {
+            actorId_endpoint_key: {
+              actorId: actor.id,
+              endpoint,
+              key: idempotencyKey,
+            },
+          },
+          create: {
             key: idempotencyKey,
             actorId: actor.id,
-            endpoint: 'POST /transfers',
-            requestHash: transfer.reference,
+            endpoint,
+            requestHash,
             responseCode: 201,
-            responseBody: JSON.parse(
-              JSON.stringify(transfer, (_k, v) =>
-                typeof v === 'bigint' ? v.toString() : v,
-              ),
-            ),
+            responseBody: serializedBody,
+            expiresAt: new Date(Date.now() + 24 * 3600 * 1000),
+          },
+          update: {
+            requestHash,
+            responseCode: 201,
+            responseBody: serializedBody,
             expiresAt: new Date(Date.now() + 24 * 3600 * 1000),
           },
         });
@@ -452,7 +561,7 @@ export class TransfersService {
       limit?: number;
     },
   ) {
-    const take = Math.min(Math.max(filters?.limit ?? 50, 1), 200);
+    const take = parseLimit(filters?.limit, 50, 200);
     const search = filters?.search?.trim();
 
     const scopeWhere =
@@ -465,7 +574,7 @@ export class TransfersService {
           }
         : {};
 
-    return this.prisma.transfer.findMany({
+    const rows = await this.prisma.transfer.findMany({
       where: {
         AND: [
           scopeWhere,
@@ -506,7 +615,7 @@ export class TransfersService {
                     },
                     {
                       tickets: {
-                        some: { code: { contains: search, mode: 'insensitive' as const } },
+                        some: { code: { equals: search.toUpperCase() } },
                       },
                     },
                   ],
@@ -524,12 +633,40 @@ export class TransfersService {
         originPaymentMethod: true,
         plannedDestPaymentMethod: true,
         financialSnapshot: true,
-        tickets: { orderBy: { createdAt: 'desc' }, take: 3 },
+        tickets: {
+          select: {
+            id: true,
+            status: true,
+            expiresAt: true,
+            createdAt: true,
+            ...(user.role === UserRole.OWNER ? { code: true } : {}),
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 3,
+        },
         payout: { include: { paymentMethod: true, operator: { select: { firstName: true, lastName: true } } } },
       },
       orderBy: { createdAt: 'desc' },
       take,
     });
+
+    // Masquage des pieces d'identite en liste operateur (Audit H3)
+    if (user.role === UserRole.OPERATOR) {
+      return rows.map((row) => ({
+        ...row,
+        sender: {
+          ...row.sender,
+          idNumber: maskIdNumber(row.sender.idNumber),
+        },
+        beneficiary: {
+          ...row.beneficiary,
+          hasRegisteredIdNumber: Boolean(row.beneficiary.idNumber),
+          idNumber: maskIdNumber(row.beneficiary.idNumber),
+        },
+      }));
+    }
+
+    return rows;
   }
 
   async getTransferById(id: string, user: AuthenticatedUser) {
@@ -960,19 +1097,12 @@ export class TransfersService {
   // ---------------- PAIEMENT ATOMIQUE ANTI-DOUBLE PAIEMENT (Section 7 & 21.3) ----------------
   async executePayout(
     transferId: string,
-    dto: {
-      paymentMethodId: string;
-      beneficiaryIdVerified: boolean;
-      beneficiaryIdType?: string;
-      beneficiaryIdNumber?: string;
-      proofReference?: string;
-      switchReason?: string;
-      beneficiaryConsentToSwitch?: boolean;
-      ticketCode?: string;
-    },
+    rawDto: unknown,
     actor: AuthenticatedUser,
     idempotencyKey?: string,
   ) {
+    const dto = validateWithZod(executePayoutSchema, rawDto);
+
     if (!dto.beneficiaryIdVerified) {
       throw new BadRequestException(
         "La vérification d'identité du bénéficiaire est obligatoire avant remise des fonds",
@@ -982,12 +1112,30 @@ export class TransfersService {
       throw new ForbiddenException('Opérateur non affecté à une agence');
     }
 
+    const endpoint = `POST /transfers/${transferId}/payout`;
+    const requestHash = sha256Hex(JSON.stringify(dto));
+
     if (idempotencyKey) {
       const existing = await this.prisma.idempotencyKey.findUnique({
-        where: { key: idempotencyKey },
+        where: {
+          actorId_endpoint_key: {
+            actorId: actor.id,
+            endpoint,
+            key: idempotencyKey,
+          },
+        },
       });
-      if (existing?.responseBody) {
-        return existing.responseBody;
+      if (existing && existing.expiresAt > new Date()) {
+        if (existing.requestHash !== requestHash) {
+          throw new UnprocessableEntityException({
+            code: 'IDEMPOTENCY_KEY_CONFLICT',
+            message:
+              "Cette clé d'idempotence a déjà été utilisée avec des paramètres de paiement différents.",
+          });
+        }
+        if (existing.responseBody) {
+          return existing.responseBody;
+        }
       }
     }
 
@@ -1050,6 +1198,36 @@ export class TransfersService {
         throw new ForbiddenException(
           'Ce transfert ne peut être payé que dans son pays de destination',
         );
+      }
+
+      // Controle de correspondance piece d'identite beneficiaire si renseignee a l'envoi (Audit H3)
+      if (transfer.beneficiary.idNumber?.trim()) {
+        const providedId = dto.beneficiaryIdNumber?.trim();
+        if (!providedId) {
+          throw new BadRequestException({
+            code: 'BENEFICIARY_ID_REQUIRED',
+            message:
+              "Le numéro de pièce d'identité du bénéficiaire est obligatoire pour ce transfert.",
+          });
+        }
+        if (
+          normalizeIdNumber(providedId) !==
+          normalizeIdNumber(transfer.beneficiary.idNumber)
+        ) {
+          // Alerte proprietaire hors transaction (pour survivre au rollback de l'exception)
+          void this.notifications.notifyAllOwners({
+            category: NotificationCategory.ALERT_ANOMALY,
+            severity: NotificationSeverity.CRITICAL,
+            title: `Anomalie pièce d'identité (${transfer.reference})`,
+            message: `${actor.firstName} ${actor.lastName} a saisi un numéro de pièce ne correspondant pas au bénéficiaire enregistré.`,
+            targetUrl: '/owner/transfers',
+          });
+          throw new ConflictException({
+            code: 'BENEFICIARY_ID_MISMATCH',
+            message:
+              "Le numéro de pièce d'identité ne correspond pas à celui enregistré pour le bénéficiaire.",
+          });
+        }
       }
 
       const snapshot = transfer.financialSnapshot;
@@ -1339,18 +1517,32 @@ export class TransfersService {
       );
 
       if (idempotencyKey) {
-        await tx.idempotencyKey.create({
-          data: {
+        const serializedPayout = JSON.parse(
+          JSON.stringify(payout, (_k, v) =>
+            typeof v === 'bigint' ? v.toString() : v,
+          ),
+        );
+        await tx.idempotencyKey.upsert({
+          where: {
+            actorId_endpoint_key: {
+              actorId: actor.id,
+              endpoint,
+              key: idempotencyKey,
+            },
+          },
+          create: {
             key: idempotencyKey,
             actorId: actor.id,
-            endpoint: `POST /transfers/${transferId}/payout`,
-            requestHash: payoutRef,
+            endpoint,
+            requestHash,
             responseCode: 201,
-            responseBody: JSON.parse(
-              JSON.stringify(payout, (_k, v) =>
-                typeof v === 'bigint' ? v.toString() : v,
-              ),
-            ),
+            responseBody: serializedPayout,
+            expiresAt: new Date(Date.now() + 24 * 3600 * 1000),
+          },
+          update: {
+            requestHash,
+            responseCode: 201,
+            responseBody: serializedPayout,
             expiresAt: new Date(Date.now() + 24 * 3600 * 1000),
           },
         });
@@ -1364,17 +1556,20 @@ export class TransfersService {
   async generateReceiptPdf(
     transferId: string,
     user: AuthenticatedUser,
-  ): Promise<Buffer> {
+  ): Promise<{ buffer: Buffer; filename: string }> {
     const transfer = await this.getTransferById(transferId, user);
     const snap = transfer.financialSnapshot;
     if (!snap) throw new BadRequestException('Instantané financier absent');
+
+    const safeRef = transfer.reference.replace(/[^A-Za-z0-9_-]/g, '');
+    const filename = `receipt-${safeRef || 'transfer'}.pdf`;
 
     const [originCur, destCur] = await Promise.all([
       this.prisma.currency.findUniqueOrThrow({ where: { code: snap.originCurrencyCode } }),
       this.prisma.currency.findUniqueOrThrow({ where: { code: snap.destinationCurrencyCode } }),
     ]);
 
-    return new Promise<Buffer>((resolve, reject) => {
+    const buffer = await new Promise<Buffer>((resolve, reject) => {
       const doc = new PDFDocument({ size: 'A4', margin: 48 });
       const chunks: Buffer[] = [];
       doc.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -1462,5 +1657,7 @@ export class TransfersService {
 
       doc.end();
     });
+
+    return { buffer, filename };
   }
 }

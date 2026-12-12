@@ -957,7 +957,7 @@ model OutboxEvent {
 }
 
 model IdempotencyKey {
-  key          String   @id
+  key          String
   actorId      String
   endpoint     String
   requestHash  String
@@ -966,5 +966,6 @@ model IdempotencyKey {
   expiresAt    DateTime
   createdAt    DateTime @default(now())
 
+  @@id([actorId, endpoint, key])
   @@index([expiresAt])
 }

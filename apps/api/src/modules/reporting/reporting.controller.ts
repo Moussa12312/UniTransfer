@@ -20,8 +20,11 @@ export class ReportingController {
 
   @Roles(UserRole.OWNER)
   @Get('owner-summary')
-  ownerSummary(@Query('countryId') countryId?: string) {
-    return this.service.getOwnerDashboardSummary({ countryId });
+  ownerSummary(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('countryId') countryId?: string,
+  ) {
+    return this.service.getOwnerDashboardSummary(user.id, { countryId });
   }
 
   @Roles(UserRole.OPERATOR)
