@@ -3,17 +3,24 @@ import {
   ExecutionContext,
   Injectable,
   NestInterceptor,
+  StreamableFile,
 } from '@nestjs/common';
 import { Observable, map } from 'rxjs';
 
 function serializeValue(value: unknown): unknown {
+  if (value === null || value === undefined) {
+    return value;
+  }
   if (typeof value === 'bigint') {
     return value.toString();
   }
   if (value instanceof Date) {
     return value.toISOString();
   }
-  if (value && typeof value === 'object') {
+  if (Buffer.isBuffer(value) || value instanceof StreamableFile) {
+    return value;
+  }
+  if (typeof value === 'object') {
     // Prisma Decimal objects expose toFixed / toString and d/s/e fields
     if (
       'toFixed' in value &&
@@ -39,6 +46,13 @@ function serializeValue(value: unknown): unknown {
 @Injectable()
 export class BigIntSerializerInterceptor implements NestInterceptor {
   intercept(_context: ExecutionContext, next: CallHandler): Observable<unknown> {
-    return next.handle().pipe(map((data) => serializeValue(data)));
+    return next.handle().pipe(
+      map((data) => {
+        if (Buffer.isBuffer(data) || data instanceof StreamableFile) {
+          return data;
+        }
+        return serializeValue(data);
+      }),
+    );
   }
 }

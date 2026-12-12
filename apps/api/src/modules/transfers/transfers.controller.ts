@@ -34,8 +34,9 @@ export class TransfersController {
   @Post('quote')
   quote(
     @Body() body: { corridorId: string; principalOriginMinor: string },
+    @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.service.quote(body.corridorId, body.principalOriginMinor);
+    return this.service.quote(body.corridorId, body.principalOriginMinor, user);
   }
 
   @Post()

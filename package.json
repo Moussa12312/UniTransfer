@@ -7,13 +7,14 @@
     "apps/*"
   ],
   "scripts": {
-    "dev:api": "npm run dev --workspace=@unitransfer/api",
-    "dev:web": "npm run dev --workspace=@unitransfer/web",
+    "dev:api": "npm run build --workspace=@unitransfer/shared && npm run dev --workspace=@unitransfer/api",
+    "dev:web": "npm run build --workspace=@unitransfer/shared && npm run dev --workspace=@unitransfer/web",
     "build": "npm run build --workspace=@unitransfer/shared && npm run build --workspace=@unitransfer/api && npm run build --workspace=@unitransfer/web",
-    "test": "npm run test --workspace=@unitransfer/shared && npm run test --workspace=@unitransfer/api",
+    "test": "npm run build --workspace=@unitransfer/shared && npm run test --workspace=@unitransfer/shared && npm run test --workspace=@unitransfer/api",
     "db:generate": "npm run db:generate --workspace=@unitransfer/api",
     "db:migrate": "npm run db:migrate --workspace=@unitransfer/api",
     "db:seed": "npm run db:seed --workspace=@unitransfer/api",
+    "db:superadmin": "npm run db:superadmin --workspace=@unitransfer/api",
     "infra:up": "docker compose up -d",
     "infra:down": "docker compose down"
   },

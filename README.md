@@ -1,81 +1,77 @@
 # UniTransfer — Plateforme Internationale de Transferts d’Argent (v2.0)
 
-Plateforme web responsive (PC & Mobile) de gestion de transferts internationaux, retraits/paiements sécurisés, tickets QR, caisses multi-moyens et transferts de liquidités inter-opérateurs.
+Plateforme web & PWA responsive (PC & Mobile) de gestion de transferts internationaux, retraits/paiements sécurisés, tickets QR, caisses multi-moyens et transferts de liquidités inter-opérateurs.
 
 ## Architecture du Monorepo
 
 ```text
-c:\UniTransfer\
+UniTransfer/
 ├── apps/
-│   ├── api/           # Backend NestJS + Prisma + PostgreSQL + Swagger OpenAPI
-│   └── web/           # Frontend Next.js (App Router) + React + Tailwind CSS + TanStack Query
+│   ├── api/           # Backend NestJS + Prisma + PostgreSQL + Swagger OpenAPI + Cron Scheduler
+│   └── web/           # Frontend Next.js 15 (App Router) + React + Tailwind CSS + TanStack Query + PWA
 ├── packages/
 │   └── shared/        # Enums métier, arithmétique monétaire BigInt (zéro float), machines à états, schémas Zod
-├── docker-compose.yml # PostgreSQL 16 (port 5433), Redis 7, MinIO (S3 local)
-└── .env.example       # Modèle des variables d'environnement
+├── docker-compose.yml # PostgreSQL 16.8-alpine local (lié à 127.0.0.1:5433)
+└── .env.example       # Modèle des variables d'environnement (ne jamais committer .env)
 ```
 
-## Principes Métier Implémentés
+## Principes Métier & Sécurité Implémentés
 
-- **Zéro barre latérale (v2.0)** : accueil Propriétaire par **8 grandes cartes d'actions** + KPI temps réel ; accueil Opérateur fidèle à la maquette par **5 cartes colorées** + widget **Ma caisse** + **Notifications**.
-- **Précision monétaire exacte** : montants stockés en `BIGINT` (unités mineures) et taux en `NUMERIC(18, 8)`.
-- **Instantané financier figé** : toute modification future de taux ou de frais n'altère jamais les transferts existants.
-- **Anti-double paiement** : verrouillage pessimiste (`SELECT ... FOR UPDATE`), clé d'idempotence (`Idempotency-Key`) et contrainte `UNIQUE(transferId)` sur `Payout`.
-- **Séparation stricte des liquidités** : un compte par *(pays, agence, opérateur, devise, moyen de paiement)*.
-- **Validation ticket ≠ Paiement** : valider un ticket ne débite aucune caisse et ne marque jamais un transfert comme payé.
-- **Changement de moyen à destination (Option C)** : jamais automatique ; uniquement vers un moyen autorisé/approvisionné avec accord explicite du bénéficiaire tracé en base.
-- **Liquidités inter-opérateurs** : même pays, même devise, même moyen ; réservation immédiate à l'acceptation ; blocage en cas de litige jusqu'à arbitrage du propriétaire.
-- **Audit inaltérable & Sécurité** : Argon2id, sessions révocables par appareil, contrôles RBAC/ABAC côté serveur, journal d'audit append-only.
+- **Zéro barre latérale (v2.0)** : accueil Propriétaire par **8 grandes cartes d'actions** + KPI temps réel ; accueil Opérateur par **5 cartes colorées** + widget **Ma caisse** + **Notifications**.
+- **Précision monétaire exacte** : montants stockés en `BIGINT` (unités mineures), rejet strict des décimales excédentaires et support de la virgule française.
+- **Instantané financier figé & Devis signés** : `quoteToken` signé HMAC-SHA256 (5 min) garantissant l'exactitude des taux et frais ; tables `TransferFinancialSnapshot`, `Payout`, `AuditLog`, `CashMovement`, `TransferEvent` protégées contre toute modification/suppression/TRUNCATE en base.
+- **Anti-double paiement & Idempotence composite** : verrouillage pessimiste (`SELECT ... FOR UPDATE`), clé d'idempotence composite `(actorId, endpoint, key)` avec hash SHA-256 (`422` en cas de divergence) et contrainte `UNIQUE(transferId)`.
+- **Authentification & MFA** : Argon2id, cookies `HttpOnly`, refresh rotatif automatique (plafond 30j), anti-énumération en temps constant, **MFA TOTP RFC 6238** chiffrée AES-256-GCM, verrouillage atomique et actions Propriétaire de déverrouillage / réinitialisation MDP.
+- **Sécurité Plateforme** : RLS activé sur 100% des tables PostgreSQL, en-têtes `CSP`, `X-Frame-Options: DENY`, `HSTS`, Web Push anti-SSRF (liste blanche HTTPS stricte), Service Worker sans cache d'API et purge complète à la déconnexion.
 
 ## Installation & Lancement Local
 
 ### 1. Prérequis
 - Node.js >= 20 (`npm workspaces`)
-- PostgreSQL 16+ (via Docker Desktop avec `docker compose up -d`, ou instance PostgreSQL locale)
+- PostgreSQL 16+ (Supabase recommandé ou Docker local `127.0.0.1:5433`)
 
-### 2. Configuration de l'environnement (Supabase ou Local/Docker)
+### 2. Configuration de l'environnement
 ```powershell
 Copy-Item .env.example .env
 ```
-- **Avec Supabase (recommandé)** : dans **Supabase Dashboard → Connect → ORMs (Prisma)**, copiez :
-  - `DATABASE_URL` (Transaction Pooler, port `6543`, avec `?pgbouncer=true&sslmode=require`)
-  - `DIRECT_URL` (Session Pooler / Direct connection, port `5432`, avec `?sslmode=require`, indispensable pour `prisma migrate`)
-- **Avec Docker Compose / PostgreSQL local** : gardez les valeurs par défaut (`localhost:5433` pour Docker ou `localhost:5432` pour PostgreSQL local).
+Renseignez `DATABASE_URL`, `DIRECT_URL`, des secrets forts (>= 32 caractères) pour `JWT_ACCESS_SECRET` / `JWT_REFRESH_SECRET`, une clé 64 hex pour `ENCRYPTION_KEY_HEX` et vos clés Web Push `VAPID_*`.
 
-### 3. Démarrer l'infrastructure Docker (PostgreSQL, Redis, MinIO)
-```powershell
-npm run infra:up
-```
-
-### 4. Installer les dépendances, appliquer les migrations et amorcer la base
+### 3. Installation, compilation du package partagé et migrations
 ```powershell
 npm install
+npm run build --workspace=@unitransfer/shared
 npm run db:generate
 npm run db:migrate
-npm run db:seed
 ```
 
-### 5. Démarrer le Backend API & le Frontend
-Dans deux terminaux distincts :
+### 4. Amorçage et création d'un compte Super Admin
 ```powershell
-# Terminal 1 — API REST (http://localhost:4000/api/v1 & Swagger http://localhost:4000/api/docs)
-npm run dev:api
+# Amorçage développement (définir SEED_OWNER_PASSWORD et SEED_OPERATOR_PASSWORD en production)
+npm run db:seed
 
-# Terminal 2 — Frontend Web (http://localhost:3000)
-npm run dev:web
+# Provisionner ou réinitialiser un compte Super Admin (rôle OWNER)
+npm run db:superadmin
 ```
 
-### Comptes de démonstration (Seed local)
-- **Propriétaire** : `owner@unitransfer.local` / `Owner@UniTransfer2026!` (surchargeable via `SEED_OWNER_PASSWORD`)
-- **Opérateur Mali (Bamako)** : `ousmane@unitransfer.local` / `Operator@UniTransfer2026!` (surchargeable via `SEED_OPERATOR_PASSWORD`)
-- **Opérateur France (Paris)** : `amara@unitransfer.local` / `Operator@UniTransfer2026!`
+### 5. Démarrer l'API & le Frontend
+```powershell
+# Développement
+npm run dev:api
+npm run dev:web
+
+# Production
+npm run build
+npm run start --workspace=@unitransfer/api
+npm run start --workspace=@unitransfer/web
+```
 
 ## Tests & Qualité
 ```powershell
-npm test   # Tests unitaires (arithmétique monétaire, machines à états, règles anti-double paiement & tickets)
+npm test   # Compile @unitransfer/shared puis exécute toute la suite Vitest (shared + api)
 npm run build
 ```
 
-## Documentation API
-Une fois le backend lancé, la spécification interactive OpenAPI / Swagger est disponible sur :
-`http://localhost:4000/api/docs`
+## Sauvegarde, Rétention & Exploitation (Section 16–17)
+- **Sauvegardes** : activer les sauvegardes quotidiennes PITR sur Supabase (rétention >= 30 jours) et tester périodiquement une restauration sur une branche dédiée.
+- **Rétention** : les journaux financiers (`AuditLog`, `CashMovement`, `TransferEvent`, `Payout`, `TransferFinancialSnapshot`) sont immuables et conservés conformément aux obligations réglementaires (5 à 10 ans). Les clés d'idempotence et sessions expirées sont purgées automatiquement par le planificateur (`ExpiryService`).
+- **Swagger OpenAPI** : disponible sur `/api/docs` en développement (`ENABLE_SWAGGER=true` requis pour l'exposer en production).

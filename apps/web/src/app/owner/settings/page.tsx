@@ -2,7 +2,7 @@
 
 import React, { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeftRight, Building2, Globe, PlusCircle, ShieldCheck } from 'lucide-react';
+import { ArrowLeftRight, Building2, Globe, PlusCircle, ShieldCheck, Sliders } from 'lucide-react';
 import { AppShell } from '@/components/AppShell';
 import { useAuth } from '@/components/providers';
 import { ApiError, apiFetch } from '@/lib/api';
@@ -54,6 +54,12 @@ export default function OwnerSettingsPage() {
   const [corFeeFixed, setCorFeeFixed] = useState('1000');
   const [corFeeBps, setCorFeeBps] = useState('100');
   const [corMaxAmount, setCorMaxAmount] = useState('5000000');
+
+  // Formulaire limites operationnelles (Audit M6)
+  const [limCountryId, setLimCountryId] = useState('');
+  const [limMaxTransfer, setLimMaxTransfer] = useState('');
+  const [limMaxPerDay, setLimMaxPerDay] = useState('');
+  const [limDelayMin, setLimDelayMin] = useState('120');
 
   const { data: countries = [] } = useQuery({
     queryKey: ['settings-countries'],
@@ -122,6 +128,49 @@ export default function OwnerSettingsPage() {
           exchangeRates: Array<{ rate: string }>;
         }>
       >('/config/corridors'),
+  });
+
+  const { data: limits = [] } = useQuery({
+    queryKey: ['settings-limits'],
+    queryFn: () =>
+      apiFetch<
+        Array<{
+          id: string;
+          countryId: string | null;
+          currencyCode: string | null;
+          maxPerLiquidityTransferMinor: string | null;
+          maxLiquidityTransfersPerDay: number | null;
+          confirmationDelayMinutes: number;
+          isActive: boolean;
+        }>
+      >('/config/limits'),
+  });
+
+  const createLimit = useMutation({
+    mutationFn: () =>
+      apiFetch('/config/limits', {
+        method: 'POST',
+        body: JSON.stringify({
+          countryId: limCountryId || undefined,
+          maxPerLiquidityTransferMinor: limMaxTransfer || undefined,
+          maxLiquidityTransfersPerDay: limMaxPerDay ? Number(limMaxPerDay) : undefined,
+          confirmationDelayMinutes: Number(limDelayMin || 120),
+        }),
+      }),
+    onSuccess: () => {
+      setLimMaxTransfer('');
+      setLimMaxPerDay('');
+      void qc.invalidateQueries({ queryKey: ['settings-limits'] });
+    },
+  });
+
+  const toggleLimit = useMutation({
+    mutationFn: (p: { id: string; isActive: boolean }) =>
+      apiFetch(`/config/limits/${p.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive: p.isActive }),
+      }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['settings-limits'] }),
   });
 
   const createMethod = useMutation({
@@ -819,6 +868,99 @@ export default function OwnerSettingsPage() {
               </div>
             ))}
           </div>
+        </section>
+
+        {/* Limites operationnelles (Audit M6) */}
+        <section className="lg:col-span-2 bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+          <div className="flex items-center gap-2 font-bold text-[#0a2558]">
+            <Sliders className="h-5 w-5 text-[#1d64f2]" />
+            Limites opérationnelles des transferts de liquidités ({limits.length})
+          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              createLimit.mutate();
+            }}
+            className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 bg-slate-50 p-4 rounded-xl"
+          >
+            {createLimit.error && (
+              <div className="sm:col-span-4 text-xs text-red-700">
+                {(createLimit.error as ApiError).message}
+              </div>
+            )}
+            <select
+              value={limCountryId}
+              onChange={(e) => setLimCountryId(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+            >
+              <option value="">Tous les pays (global)</option>
+              {countries.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+            <input
+              placeholder="Plafond par demande (mineurs)"
+              value={limMaxTransfer}
+              onChange={(e) => setLimMaxTransfer(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white font-mono"
+            />
+            <input
+              type="number"
+              min={1}
+              placeholder="Max demandes / jour"
+              value={limMaxPerDay}
+              onChange={(e) => setLimMaxPerDay(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs bg-white"
+            />
+            <div className="flex gap-2">
+              <input
+                type="number"
+                min={5}
+                placeholder="Délai (min)"
+                value={limDelayMin}
+                onChange={(e) => setLimDelayMin(e.target.value)}
+                className="w-24 rounded-lg border border-slate-300 px-2.5 py-2 text-xs bg-white"
+              />
+              <button
+                type="submit"
+                disabled={createLimit.isPending}
+                className="flex-1 py-2 rounded-lg bg-[#0a2558] text-white text-xs font-bold cursor-pointer"
+              >
+                Ajouter
+              </button>
+            </div>
+          </form>
+          {limits.length > 0 && (
+            <div className="divide-y divide-slate-100">
+              {limits.map((l) => (
+                <div key={l.id} className="py-2.5 flex items-center justify-between text-xs">
+                  <div>
+                    <div className="font-semibold text-slate-900">
+                      Plafond demande :{' '}
+                      <span className="font-mono">
+                        {l.maxPerLiquidityTransferMinor ?? 'Illimité'}
+                      </span>{' '}
+                      • Max/jour : {l.maxLiquidityTransfersPerDay ?? '—'} • Expiration :{' '}
+                      {l.confirmationDelayMinutes} min
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => toggleLimit.mutate({ id: l.id, isActive: !l.isActive })}
+                    className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
+                      l.isActive
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-slate-200 text-slate-600'
+                    }`}
+                  >
+                    {l.isActive ? 'Active' : 'Désactivée'}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       </div>
     </AppShell>

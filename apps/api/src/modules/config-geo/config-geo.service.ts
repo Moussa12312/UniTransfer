@@ -91,7 +91,23 @@ export class ConfigGeoService {
   }
 
   // ---------------- PAYS ----------------
-  listCountries(activeOnly = false) {
+  async listCountries(activeOnly = false, user?: AuthenticatedUser) {
+    if (user?.role === UserRole.OPERATOR) {
+      return this.prisma.country.findMany({
+        where: { isActive: true },
+        select: {
+          id: true,
+          code: true,
+          name: true,
+          dialCode: true,
+          timezone: true,
+          defaultLocale: true,
+          isActive: true,
+          currencies: { include: { currency: true } },
+        },
+        orderBy: { name: 'asc' },
+      });
+    }
     return this.prisma.country.findMany({
       where: activeOnly ? { isActive: true } : undefined,
       include: {
@@ -167,7 +183,23 @@ export class ConfigGeoService {
   }
 
   // ---------------- AGENCES ----------------
-  listAgencies(countryId?: string) {
+  listAgencies(countryId?: string, user?: AuthenticatedUser) {
+    // M3 : un operateur ne voit que les agences actives de son pays (champs minimaux)
+    if (user?.role === UserRole.OPERATOR) {
+      if (!user.countryId) return [];
+      return this.prisma.agency.findMany({
+        where: { countryId: user.countryId, isActive: true },
+        select: {
+          id: true,
+          code: true,
+          name: true,
+          city: true,
+          countryId: true,
+          isActive: true,
+        },
+        orderBy: { name: 'asc' },
+      });
+    }
     return this.prisma.agency.findMany({
       where: countryId ? { countryId } : undefined,
       include: {
@@ -227,7 +259,11 @@ export class ConfigGeoService {
         },
       });
       return assignments.map((a) => {
-        const { configEncryptedJson: _cfg, ...safePm } = a.paymentMethod;
+        const {
+          configEncryptedJson: _cfg,
+          maxOperationMinor: _maxOp,
+          ...safePm
+        } = a.paymentMethod;
         return safePm;
       });
     }
@@ -345,7 +381,7 @@ export class ConfigGeoService {
           }
         : undefined;
 
-    return this.prisma.corridor.findMany({
+    const corridors = await this.prisma.corridor.findMany({
       where,
       include: {
         originCountry: true,
@@ -363,6 +399,23 @@ export class ConfigGeoService {
       },
       orderBy: { name: 'asc' },
     });
+
+    // M3 : masquer la commission interne du proprietaire aux operateurs
+    if (user.role === UserRole.OPERATOR) {
+      return corridors.map((c) => ({
+        ...c,
+        feeRules: c.feeRules.map((r) => ({
+          id: r.id,
+          corridorId: r.corridorId,
+          feeFixedOriginMinor: r.feeFixedOriginMinor,
+          feePercentBps: r.feePercentBps,
+          effectiveFrom: r.effectiveFrom,
+          isActive: r.isActive,
+        })),
+      }));
+    }
+
+    return corridors;
   }
 
   async createCorridor(
@@ -387,8 +440,32 @@ export class ConfigGeoService {
     },
     actor: AuthenticatedUser,
   ) {
+    // M2 : validations de coherence metier strictes
+    if (dto.originCountryId === dto.destinationCountryId) {
+      throw new BadRequestException(
+        "Le pays d'origine et le pays de destination doivent être différents",
+      );
+    }
+    const rateNum = Number(dto.exchangeRate);
+    if (!Number.isFinite(rateNum) || rateNum <= 0) {
+      throw new BadRequestException('Le taux de change initial doit être strictement positif');
+    }
     if (BigInt(dto.minAmountOriginMinor) > BigInt(dto.maxAmountOriginMinor)) {
       throw new BadRequestException('Le montant minimum ne peut dépasser le maximum');
+    }
+
+    const [originCountry, destCountry, originCurr, destCurr] = await Promise.all([
+      this.prisma.country.findUnique({ where: { id: dto.originCountryId } }),
+      this.prisma.country.findUnique({ where: { id: dto.destinationCountryId } }),
+      this.prisma.currency.findUnique({ where: { code: dto.originCurrencyCode } }),
+      this.prisma.currency.findUnique({ where: { code: dto.destinationCurrencyCode } }),
+    ]);
+
+    if (!originCountry || !originCountry.isActive || !destCountry || !destCountry.isActive) {
+      throw new BadRequestException('Les pays sélectionnés doivent exister et être actifs');
+    }
+    if (!originCurr || !destCurr) {
+      throw new BadRequestException('Les devises sélectionnées sont introuvables');
     }
 
     const corridor = await this.prisma.$transaction(async (tx) => {
@@ -623,5 +700,52 @@ export class ConfigGeoService {
       afterJson: created,
     });
     return created;
+  }
+
+  async updateLimit(id: string, rawDto: unknown, actor: AuthenticatedUser) {
+    const dto = validateWithZod(
+      upsertLimitSchema.extend({ isActive: z.boolean().optional() }),
+      rawDto,
+    );
+    const before = await this.prisma.operationalLimit.findUnique({ where: { id } });
+    if (!before) throw new NotFoundException('Limite opérationnelle introuvable');
+
+    const updated = await this.prisma.operationalLimit.update({
+      where: { id },
+      data: {
+        ...(dto.maxPerLiquidityTransferMinor !== undefined
+          ? {
+              maxPerLiquidityTransferMinor: dto.maxPerLiquidityTransferMinor
+                ? BigInt(dto.maxPerLiquidityTransferMinor)
+                : null,
+            }
+          : {}),
+        ...(dto.maxLiquidityTransfersPerDay !== undefined
+          ? { maxLiquidityTransfersPerDay: dto.maxLiquidityTransfersPerDay }
+          : {}),
+        ...(dto.maxLiquidityBalanceMinor !== undefined
+          ? {
+              maxLiquidityBalanceMinor: dto.maxLiquidityBalanceMinor
+                ? BigInt(dto.maxLiquidityBalanceMinor)
+                : null,
+            }
+          : {}),
+        ...(dto.confirmationDelayMinutes !== undefined
+          ? { confirmationDelayMinutes: dto.confirmationDelayMinutes }
+          : {}),
+        ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+      },
+    });
+
+    await this.audit.log({
+      actorId: actor.id,
+      actorRole: actor.role,
+      action: 'OPERATIONAL_LIMIT_UPDATED',
+      entityType: 'OperationalLimit',
+      entityId: id,
+      beforeJson: before,
+      afterJson: updated,
+    });
+    return updated;
   }
 }

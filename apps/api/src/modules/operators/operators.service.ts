@@ -10,9 +10,14 @@ import { z } from 'zod';
 import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { parseLimit } from '../../common/utils/pagination.util';
-import { generateReference } from '../../common/utils/reference.util';
+import { generateOperatorCode } from '../../common/utils/reference.util';
 import { validateWithZod } from '../../common/utils/zod.util';
 import { AuditService } from '../audit/audit.service';
+
+const updateAssignmentsSchema = z.object({
+  agencyId: z.string().uuid().optional(),
+  paymentMethodIds: z.array(z.string().uuid()).min(1).optional(),
+});
 
 const resetOperatorPasswordSchema = z.object({
   newPassword: z
@@ -137,15 +142,36 @@ export class OperatorsService {
     const exists = await this.prisma.user.findUnique({ where: { email } });
     if (exists) throw new ConflictException('Cette adresse e-mail est déjà utilisée');
 
-    const agency = await this.prisma.agency.findUnique({
-      where: { id: dto.agencyId },
-    });
-    if (!agency || agency.countryId !== dto.countryId) {
-      throw new BadRequestException("L'agence ne correspond pas au pays sélectionné");
+    const [country, agency] = await Promise.all([
+      this.prisma.country.findUnique({ where: { id: dto.countryId } }),
+      this.prisma.agency.findUnique({ where: { id: dto.agencyId } }),
+    ]);
+    if (!country || !country.isActive) {
+      throw new BadRequestException('Le pays sélectionné est introuvable ou inactif');
+    }
+    if (!agency || !agency.isActive || agency.countryId !== dto.countryId) {
+      throw new BadRequestException("L'agence sélectionnée est inactive ou ne correspond pas au pays");
+    }
+
+    const uniqueMethodIds = Array.from(new Set(dto.paymentMethodIds));
+    const validMethods =
+      uniqueMethodIds.length > 0
+        ? await this.prisma.paymentMethod.findMany({
+            where: {
+              id: { in: uniqueMethodIds },
+              countryId: dto.countryId,
+              isActive: true,
+            },
+          })
+        : [];
+    if (validMethods.length !== uniqueMethodIds.length) {
+      throw new BadRequestException(
+        'Un ou plusieurs moyens de paiement sélectionnés sont invalides ou inactifs pour ce pays',
+      );
     }
 
     const passwordHash = await argon2.hash(dto.password, { type: argon2.argon2id });
-    const operatorCode = generateReference('OP').slice(0, 14);
+    const operatorCode = generateOperatorCode();
 
     return this.prisma.$transaction(async (tx) => {
       const created = await tx.user.create({
@@ -162,29 +188,19 @@ export class OperatorsService {
         },
       });
 
-      if (dto.paymentMethodIds.length > 0) {
-        const methods = await tx.paymentMethod.findMany({
-          where: {
-            id: { in: dto.paymentMethodIds },
+      for (const pm of validMethods) {
+        await tx.operatorPaymentMethod.create({
+          data: { userId: created.id, paymentMethodId: pm.id },
+        });
+        await tx.liquidityAccount.create({
+          data: {
             countryId: dto.countryId,
-            isActive: true,
+            agencyId: dto.agencyId,
+            operatorId: created.id,
+            currencyCode: pm.currencyCode,
+            paymentMethodId: pm.id,
           },
         });
-
-        for (const pm of methods) {
-          await tx.operatorPaymentMethod.create({
-            data: { userId: created.id, paymentMethodId: pm.id },
-          });
-          await tx.liquidityAccount.create({
-            data: {
-              countryId: dto.countryId,
-              agencyId: dto.agencyId,
-              operatorId: created.id,
-              currencyCode: pm.currencyCode,
-              paymentMethodId: pm.id,
-            },
-          });
-        }
       }
 
       await this.audit.log(
@@ -393,6 +409,116 @@ export class OperatorsService {
 
     const { passwordHash: _p, mfaSecretEncrypted: _m, ...safe } = updated;
     return safe;
+  }
+
+  /**
+   * Mise a jour de l'agence et/ou des moyens de paiement autorises d'un operateur (Audit M2).
+   */
+  async updateAssignments(
+    id: string,
+    rawBody: unknown,
+    actor: AuthenticatedUser,
+  ) {
+    const dto = validateWithZod(updateAssignmentsSchema, rawBody);
+    const op = await this.prisma.user.findUnique({ where: { id } });
+    if (!op || op.role !== UserRole.OPERATOR || !op.countryId) {
+      throw new NotFoundException('Opérateur introuvable');
+    }
+
+    let nextAgencyId = op.agencyId;
+    if (dto.agencyId) {
+      const agency = await this.prisma.agency.findUnique({
+        where: { id: dto.agencyId },
+      });
+      if (!agency || !agency.isActive || agency.countryId !== op.countryId) {
+        throw new BadRequestException(
+          "L'agence doit être active et appartenir au pays de l'opérateur",
+        );
+      }
+      nextAgencyId = agency.id;
+    }
+
+    const validMethods = dto.paymentMethodIds
+      ? await this.prisma.paymentMethod.findMany({
+          where: {
+            id: { in: Array.from(new Set(dto.paymentMethodIds)) },
+            countryId: op.countryId,
+            isActive: true,
+          },
+        })
+      : null;
+
+    if (
+      validMethods &&
+      dto.paymentMethodIds &&
+      validMethods.length !== new Set(dto.paymentMethodIds).size
+    ) {
+      throw new BadRequestException(
+        'Un ou plusieurs moyens de paiement sont invalides ou inactifs pour ce pays',
+      );
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      if (dto.agencyId && dto.agencyId !== op.agencyId) {
+        await tx.user.update({
+          where: { id },
+          data: { agencyId: nextAgencyId },
+        });
+      }
+
+      if (validMethods && nextAgencyId) {
+        const activeIds = validMethods.map((m) => m.id);
+        await tx.operatorPaymentMethod.updateMany({
+          where: { userId: id, paymentMethodId: { notIn: activeIds } },
+          data: { isActive: false },
+        });
+
+        for (const pm of validMethods) {
+          await tx.operatorPaymentMethod.upsert({
+            where: { userId_paymentMethodId: { userId: id, paymentMethodId: pm.id } },
+            update: { isActive: true },
+            create: { userId: id, paymentMethodId: pm.id, isActive: true },
+          });
+
+          await tx.liquidityAccount.upsert({
+            where: {
+              countryId_agencyId_operatorId_currencyCode_paymentMethodId: {
+                countryId: op.countryId!,
+                agencyId: nextAgencyId,
+                operatorId: id,
+                currencyCode: pm.currencyCode,
+                paymentMethodId: pm.id,
+              },
+            },
+            update: { isActive: true },
+            create: {
+              countryId: op.countryId!,
+              agencyId: nextAgencyId,
+              operatorId: id,
+              currencyCode: pm.currencyCode,
+              paymentMethodId: pm.id,
+            },
+          });
+        }
+      }
+
+      await this.audit.log(
+        {
+          actorId: actor.id,
+          actorRole: actor.role,
+          action: 'OPERATOR_ASSIGNMENTS_UPDATED',
+          entityType: 'User',
+          entityId: id,
+          afterJson: {
+            agencyId: nextAgencyId,
+            paymentMethodIds: dto.paymentMethodIds,
+          },
+        },
+        tx,
+      );
+
+      return { id, agencyId: nextAgencyId, updated: true };
+    });
   }
 
   async listActivities(filters?: {

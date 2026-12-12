@@ -2,7 +2,7 @@
 
 import React, { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeftRight, Scale, Wallet } from 'lucide-react';
+import { AlertTriangle, ArrowDownRight, ArrowLeftRight, Scale, Sun, Wallet } from 'lucide-react';
 import { formatMoneyDisplay, majorToMinor } from '@unitransfer/shared';
 import { AppShell } from '@/components/AppShell';
 import { useAuth } from '@/components/providers';
@@ -53,6 +53,24 @@ export default function OperatorCashboxPage() {
   const [recAccountId, setRecAccountId] = useState('');
   const [recDeclared, setRecDeclared] = useState('');
   const [recNote, setRecNote] = useState('');
+
+  // Sorties de caisse autorisees (M6 — POST /cashbox/outflows)
+  const [outAccountId, setOutAccountId] = useState('');
+  const [outType, setOutType] = useState<
+    'OWNER_REMITTANCE' | 'PARTNER_RETURN' | 'AUTHORIZED_EXPENSE'
+  >('OWNER_REMITTANCE');
+  const [outAmount, setOutAmount] = useState('');
+  const [outDest, setOutDest] = useState('');
+  const [outReason, setOutReason] = useState('');
+
+  // Ouverture de caisse (M6 — POST /cashbox/opening-declaration)
+  const [openAccountId, setOpenAccountId] = useState('');
+  const [openDeclared, setOpenDeclared] = useState('');
+  const [openNote, setOpenNote] = useState('');
+
+  // Ouverture de litige sur une demande de liquidites (M6 — POST /liquidity/requests/:id/dispute)
+  const [disputeTargetId, setDisputeTargetId] = useState<string | null>(null);
+  const [disputeReason, setDisputeReason] = useState('');
 
   const { data: accounts = [] } = useQuery({
     queryKey: ['operator-cashbox-accounts'],
@@ -139,6 +157,62 @@ export default function OperatorCashboxPage() {
     onSuccess: () => {
       setRecDeclared('');
       setRecNote('');
+      refreshAll();
+    },
+  });
+
+  const outflowMutation = useMutation({
+    mutationFn: () => {
+      const acc = accounts.find((a) => a.id === outAccountId);
+      if (!acc) throw new Error('Compte requis');
+      return apiFetch('/cashbox/outflows', {
+        method: 'POST',
+        body: JSON.stringify({
+          liquidityAccountId: acc.id,
+          type: outType,
+          amountMinor: majorToMinor(outAmount, acc.currency.decimals).toString(),
+          destination: outDest,
+          reason: outReason,
+        }),
+      });
+    },
+    onSuccess: () => {
+      setOutAmount('');
+      setOutDest('');
+      setOutReason('');
+      refreshAll();
+    },
+  });
+
+  const openingMutation = useMutation({
+    mutationFn: () => {
+      const acc = accounts.find((a) => a.id === openAccountId);
+      if (!acc) throw new Error('Compte requis');
+      return apiFetch('/cashbox/opening-declaration', {
+        method: 'POST',
+        body: JSON.stringify({
+          liquidityAccountId: acc.id,
+          declaredMinor: majorToMinor(openDeclared, acc.currency.decimals).toString(),
+          note: openNote || undefined,
+        }),
+      });
+    },
+    onSuccess: () => {
+      setOpenDeclared('');
+      setOpenNote('');
+      refreshAll();
+    },
+  });
+
+  const disputeMutation = useMutation({
+    mutationFn: (p: { id: string; reason: string }) =>
+      apiFetch(`/liquidity/requests/${p.id}/dispute`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: p.reason }),
+      }),
+    onSuccess: () => {
+      setDisputeTargetId(null);
+      setDisputeReason('');
       refreshAll();
     },
   });
@@ -327,6 +401,148 @@ export default function OperatorCashboxPage() {
               Déclarer le rapprochement
             </button>
           </form>
+
+          {/* Sortie de caisse autorisee (Audit M6) */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              outflowMutation.mutate();
+            }}
+            className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3.5"
+          >
+            <div className="flex items-center gap-2 font-bold text-[#0a2558]">
+              <ArrowDownRight className="h-5 w-5 text-rose-600" />
+              Sortie de caisse autorisée
+            </div>
+            {outflowMutation.error && (
+              <div className="p-2.5 rounded-xl bg-red-50 text-xs text-red-700">
+                {(outflowMutation.error as ApiError).message}
+              </div>
+            )}
+            {outflowMutation.isSuccess && (
+              <div className="p-2.5 rounded-xl bg-emerald-50 text-xs text-emerald-800">
+                Sortie de caisse enregistrée et tracée dans le journal.
+              </div>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <select
+                required
+                value={outAccountId}
+                onChange={(e) => setOutAccountId(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              >
+                <option value="">Compte débité...</option>
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.paymentMethod.name} ({a.currencyCode})
+                  </option>
+                ))}
+              </select>
+              <select
+                value={outType}
+                onChange={(e) =>
+                  setOutType(
+                    e.target.value as
+                      | 'OWNER_REMITTANCE'
+                      | 'PARTNER_RETURN'
+                      | 'AUTHORIZED_EXPENSE',
+                  )
+                }
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              >
+                <option value="OWNER_REMITTANCE">Remise au Propriétaire</option>
+                <option value="PARTNER_RETURN">Retour Partenaire</option>
+                <option value="AUTHORIZED_EXPENSE">Dépense Autorisée</option>
+              </select>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <input
+                required
+                placeholder="Montant de la sortie *"
+                value={outAmount}
+                onChange={(e) => setOutAmount(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              />
+              <input
+                required
+                placeholder="Destinataire *"
+                value={outDest}
+                onChange={(e) => setOutDest(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <input
+              required
+              placeholder="Motif détaillé *"
+              value={outReason}
+              onChange={(e) => setOutReason(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+            <button
+              type="submit"
+              disabled={outflowMutation.isPending}
+              className="w-full py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-bold disabled:opacity-50 cursor-pointer"
+            >
+              Enregistrer la sortie de caisse
+            </button>
+          </form>
+
+          {/* Ouverture de caisse quotidienne (Audit M6) */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              openingMutation.mutate();
+            }}
+            className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3.5"
+          >
+            <div className="flex items-center gap-2 font-bold text-[#0a2558]">
+              <Sun className="h-5 w-5 text-blue-600" />
+              Déclaration d&apos;ouverture de caisse
+            </div>
+            {openingMutation.error && (
+              <div className="p-2.5 rounded-xl bg-red-50 text-xs text-red-700">
+                {(openingMutation.error as ApiError).message}
+              </div>
+            )}
+            {openingMutation.isSuccess && (
+              <div className="p-2.5 rounded-xl bg-emerald-50 text-xs text-emerald-800">
+                Déclaration d&apos;ouverture enregistrée.
+              </div>
+            )}
+            <select
+              required
+              value={openAccountId}
+              onChange={(e) => setOpenAccountId(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            >
+              <option value="">Compte ouvert...</option>
+              {accounts.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.paymentMethod.name} ({a.currencyCode})
+                </option>
+              ))}
+            </select>
+            <input
+              required
+              placeholder="Solde constaté à l'ouverture *"
+              value={openDeclared}
+              onChange={(e) => setOpenDeclared(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+            <input
+              placeholder="Observation (optionnelle)"
+              value={openNote}
+              onChange={(e) => setOpenNote(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+            <button
+              type="submit"
+              disabled={openingMutation.isPending}
+              className="w-full py-2.5 rounded-xl bg-[#1d64f2] hover:bg-[#1552cc] text-white text-sm font-bold disabled:opacity-50 cursor-pointer"
+            >
+              Valider l&apos;ouverture de caisse
+            </button>
+          </form>
         </div>
 
         {/* Suivi des demandes de liquidites */}
@@ -342,10 +558,10 @@ export default function OperatorCashboxPage() {
                 const isTarget = r.targetOperatorId === user?.id;
                 const isRequester = r.requesterOperatorId === user?.id;
                 return (
-                  <div
-                    key={r.id}
-                    className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                  >
+                  <div key={r.id}>
+                    <div
+                      className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
                     <div className="text-xs space-y-0.5">
                       <div className="font-mono font-bold text-[#0a2558]">
                         {r.reference} — {r.paymentMethod.name}
@@ -396,16 +612,52 @@ export default function OperatorCashboxPage() {
                         </button>
                       )}
                       {isRequester && r.status === 'HANDOVER_DECLARED' && (
-                        <button
-                          type="button"
-                          onClick={() => confirmMutation.mutate(r.id)}
-                          className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold cursor-pointer"
-                        >
-                          Confirmer réception réelle
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => confirmMutation.mutate(r.id)}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold cursor-pointer"
+                          >
+                            Confirmer réception réelle
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDisputeTargetId((prev) => (prev === r.id ? null : r.id))
+                            }
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-red-50 text-red-700 border border-red-200 text-xs font-bold cursor-pointer"
+                          >
+                            <AlertTriangle className="h-3.5 w-3.5" />
+                            Ouvrir un litige
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
+                  {disputeTargetId === r.id && (
+                    <div className="pb-3.5 flex flex-col sm:flex-row gap-2">
+                      <input
+                        placeholder="Décrivez le motif du litige (ex: fonds non reçus)..."
+                        value={disputeReason}
+                        onChange={(e) => setDisputeReason(e.target.value)}
+                        className="flex-1 rounded-lg border border-red-300 px-3 py-2 text-xs"
+                      />
+                      <button
+                        type="button"
+                        disabled={disputeReason.trim().length < 5 || disputeMutation.isPending}
+                        onClick={() =>
+                          disputeMutation.mutate({
+                            id: r.id,
+                            reason: disputeReason.trim(),
+                          })
+                        }
+                        className="px-3.5 py-2 rounded-lg bg-red-600 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                      >
+                        Transmettre au Propriétaire
+                      </button>
+                    </div>
+                  )}
+                </div>
                 );
               })}
             </div>

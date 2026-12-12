@@ -1,3 +1,4 @@
+import * as fs from 'fs';
 import {
   BadRequestException,
   ConflictException,
@@ -30,6 +31,8 @@ import { z } from 'zod';
 import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import {
+  decryptAesGcm,
+  encryptAesGcm,
   sha256Hex,
   signQuoteToken,
   verifyQuoteToken,
@@ -86,11 +89,43 @@ function normalizeIdNumber(value: string): string {
   return value.replace(/[\s-]+/g, '').toUpperCase();
 }
 
+function encryptIdNumberAtRest(raw: string | undefined): string | undefined {
+  const cleaned = raw?.trim();
+  if (!cleaned) return undefined;
+  return `enc:${encryptAesGcm(cleaned)}`;
+}
+
+function decryptIdNumberSafe(stored: string | null | undefined): string | null {
+  if (!stored) return null;
+  if (stored.startsWith('enc:')) {
+    try {
+      return decryptAesGcm(stored.slice(4));
+    } catch {
+      return null;
+    }
+  }
+  return stored;
+}
+
 function maskIdNumber(value: string | null | undefined): string | null {
-  if (!value) return null;
-  const trimmed = value.trim();
+  const plain = decryptIdNumberSafe(value);
+  if (!plain) return null;
+  const trimmed = plain.trim();
   if (trimmed.length <= 4) return '****';
   return `${'*'.repeat(Math.min(trimmed.length - 4, 8))}${trimmed.slice(-4)}`;
+}
+
+function findUnicodeFontPath(): string | null {
+  const candidates = [
+    'C:\\Windows\\Fonts\\segoeui.ttf',
+    'C:\\Windows\\Fonts\\arial.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    '/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf',
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
 }
 
 @Injectable()
@@ -101,7 +136,10 @@ export class TransfersService {
     private readonly notifications: NotificationsService,
   ) {}
 
-  async quote(corridorIdInput: string, principalOriginMinorInput: string) {
+  private async computeQuote(
+    corridorIdInput: string,
+    principalOriginMinorInput: string,
+  ) {
     const { corridorId, principalOriginMinor: principalOriginMinorStr } =
       validateWithZod(quoteRequestSchema, {
         corridorId: corridorIdInput,
@@ -191,6 +229,23 @@ export class TransfersService {
     };
   }
 
+  async quote(
+    corridorIdInput: string,
+    principalOriginMinorInput: string,
+    actor?: AuthenticatedUser,
+  ) {
+    const full = await this.computeQuote(
+      corridorIdInput,
+      principalOriginMinorInput,
+    );
+    // M3 : ne pas exposer la marge/commission du proprietaire aux operateurs
+    if (actor?.role === UserRole.OPERATOR) {
+      const { commissionOriginMinor: _hidden, ...operatorQuote } = full;
+      return operatorQuote;
+    }
+    return full;
+  }
+
   async createTransfer(
     rawDto: unknown,
     actor: AuthenticatedUser,
@@ -236,7 +291,7 @@ export class TransfersService {
       }
     }
 
-    const quote = await this.quote(dto.corridorId, dto.principalOriginMinor);
+    const quote = await this.computeQuote(dto.corridorId, dto.principalOriginMinor);
 
     // Verification cryptographique du devis signe (Audit H2)
     if (dto.quoteToken) {
@@ -285,6 +340,23 @@ export class TransfersService {
       originMethod.currencyCode !== corridor.originCurrencyCode
     ) {
       throw new BadRequestException("Moyen de collecte d'origine invalide ou inactif");
+    }
+
+    // M2 : valider plannedDestPaymentMethodId s'il est fourni
+    if (dto.plannedDestPaymentMethodId) {
+      const plannedDest = await this.prisma.paymentMethod.findUnique({
+        where: { id: dto.plannedDestPaymentMethodId },
+      });
+      if (
+        !plannedDest ||
+        !plannedDest.isActive ||
+        plannedDest.countryId !== corridor.destinationCountryId ||
+        plannedDest.currencyCode !== corridor.destinationCurrencyCode
+      ) {
+        throw new BadRequestException(
+          'Moyen de retrait prévu à destination invalide ou inactif',
+        );
+      }
     }
 
     if (actor.role === UserRole.OPERATOR) {
@@ -345,7 +417,7 @@ export class TransfersService {
           phone: dto.sender.phone.trim(),
           countryId: corridor.originCountryId,
           idType: dto.sender.idType?.trim(),
-          idNumber: dto.sender.idNumber?.trim(),
+          idNumber: encryptIdNumberAtRest(dto.sender.idNumber),
         },
       });
 
@@ -356,7 +428,7 @@ export class TransfersService {
           phone: dto.beneficiary.phone.trim(),
           countryId: corridor.destinationCountryId,
           idType: dto.beneficiary.idType?.trim(),
-          idNumber: dto.beneficiary.idNumber?.trim(),
+          idNumber: encryptIdNumberAtRest(dto.beneficiary.idNumber),
         },
       });
 
@@ -1200,8 +1272,9 @@ export class TransfersService {
         );
       }
 
-      // Controle de correspondance piece d'identite beneficiaire si renseignee a l'envoi (Audit H3)
-      if (transfer.beneficiary.idNumber?.trim()) {
+      // Controle de correspondance piece d'identite beneficiaire si renseignee a l'envoi (Audit H3 + M5)
+      const storedBenefId = decryptIdNumberSafe(transfer.beneficiary.idNumber)?.trim();
+      if (storedBenefId) {
         const providedId = dto.beneficiaryIdNumber?.trim();
         if (!providedId) {
           throw new BadRequestException({
@@ -1210,10 +1283,7 @@ export class TransfersService {
               "Le numéro de pièce d'identité du bénéficiaire est obligatoire pour ce transfert.",
           });
         }
-        if (
-          normalizeIdNumber(providedId) !==
-          normalizeIdNumber(transfer.beneficiary.idNumber)
-        ) {
+        if (normalizeIdNumber(providedId) !== normalizeIdNumber(storedBenefId)) {
           // Alerte proprietaire hors transaction (pour survivre au rollback de l'exception)
           void this.notifications.notifyAllOwners({
             category: NotificationCategory.ALERT_ANOMALY,
@@ -1267,10 +1337,26 @@ export class TransfersService {
         include: { paymentMethod: true, currency: true },
       });
 
-      if (!account || !account.isActive) {
+      if (!account || !account.isActive || !account.paymentMethod.isActive) {
         throw new ForbiddenException(
-          "Vous ne disposez pas d'un compte de liquidité actif pour ce moyen de paiement",
+          "Vous ne disposez pas d'un compte de liquidité ou d'un moyen de paiement actif",
         );
+      }
+
+      if (actor.role === UserRole.OPERATOR) {
+        const assignment = await tx.operatorPaymentMethod.findUnique({
+          where: {
+            userId_paymentMethodId: {
+              userId: actor.id,
+              paymentMethodId: dto.paymentMethodId,
+            },
+          },
+        });
+        if (!assignment || !assignment.isActive) {
+          throw new ForbiddenException(
+            "Vous n'êtes plus autorisé à utiliser ce moyen de paiement",
+          );
+        }
       }
 
       await tx.$queryRaw`
@@ -1383,7 +1469,7 @@ export class TransfersService {
           amountMinor: snapshot.netPayoutDestMinor,
           beneficiaryIdVerified: true,
           beneficiaryIdType: dto.beneficiaryIdType?.trim(),
-          beneficiaryIdNumber: dto.beneficiaryIdNumber?.trim(),
+          beneficiaryIdNumber: encryptIdNumberAtRest(dto.beneficiaryIdNumber),
           proofReference: dto.proofReference?.trim(),
           paidAt: now,
         },
@@ -1571,6 +1657,11 @@ export class TransfersService {
 
     const buffer = await new Promise<Buffer>((resolve, reject) => {
       const doc = new PDFDocument({ size: 'A4', margin: 48 });
+      const unicodeFont = findUnicodeFontPath();
+      if (unicodeFont) {
+        doc.registerFont('UniSans', unicodeFont);
+        doc.font('UniSans');
+      }
       const chunks: Buffer[] = [];
       doc.on('data', (chunk: Buffer) => chunks.push(chunk));
       doc.on('end', () => resolve(Buffer.concat(chunks)));

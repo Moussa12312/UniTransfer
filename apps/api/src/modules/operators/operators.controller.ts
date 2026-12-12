@@ -83,6 +83,16 @@ export class OperatorsController {
   }
 
   @Roles(UserRole.OWNER)
+  @Patch(':id/assignments')
+  updateAssignments(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.service.updateAssignments(id, body, user);
+  }
+
+  @Roles(UserRole.OWNER)
   @Patch(':id/liquidity-block')
   toggleLiquidityBlock(
     @Param('id', ParseUUIDPipe) id: string,

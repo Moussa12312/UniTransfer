@@ -1,3 +1,4 @@
+import * as path from 'path';
 import {
   Controller,
   Get,
@@ -52,7 +53,12 @@ class HealthController {
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
-      envFilePath: ['../../.env', '.env'],
+      envFilePath: [
+        path.resolve(__dirname, '../../../.env'),
+        path.resolve(__dirname, '../../../../.env'),
+        '../../.env',
+        '.env',
+      ],
       validate: validateEnv,
     }),
     ScheduleModule.forRoot(),

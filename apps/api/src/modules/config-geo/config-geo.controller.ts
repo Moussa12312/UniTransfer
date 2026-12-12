@@ -47,8 +47,11 @@ export class ConfigGeoController {
   }
 
   @Get('countries')
-  listCountries(@Query('activeOnly') activeOnly?: string) {
-    return this.service.listCountries(activeOnly === 'true');
+  listCountries(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('activeOnly') activeOnly?: string,
+  ) {
+    return this.service.listCountries(activeOnly === 'true', user);
   }
 
   @Roles(UserRole.OWNER)
@@ -68,8 +71,11 @@ export class ConfigGeoController {
   }
 
   @Get('agencies')
-  listAgencies(@Query('countryId') countryId?: string) {
-    return this.service.listAgencies(countryId);
+  listAgencies(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('countryId') countryId?: string,
+  ) {
+    return this.service.listAgencies(countryId, user);
   }
 
   @Roles(UserRole.OWNER)
@@ -160,5 +166,15 @@ export class ConfigGeoController {
   @Post('limits')
   createLimit(@Body() body: unknown, @CurrentUser() user: AuthenticatedUser) {
     return this.service.upsertLimit(body, user);
+  }
+
+  @Roles(UserRole.OWNER)
+  @Patch('limits/:id')
+  updateLimit(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.service.updateLimit(id, body, user);
   }
 }

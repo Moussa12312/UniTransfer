@@ -211,6 +211,15 @@ async function main() {
   }
 
   // 5. Utilisateurs initiaux (Proprietaire + 2 Operateurs)
+  // M7 : interdire les mots de passe de demonstration par defaut en production
+  if (
+    process.env.NODE_ENV === 'production' &&
+    (!process.env.SEED_OWNER_PASSWORD || !process.env.SEED_OPERATOR_PASSWORD)
+  ) {
+    throw new Error(
+      'En production, SEED_OWNER_PASSWORD et SEED_OPERATOR_PASSWORD doivent être explicitement définis.',
+    );
+  }
   const ownerPassword = process.env.SEED_OWNER_PASSWORD || 'Owner@UniTransfer2026!';
   const operatorPassword = process.env.SEED_OPERATOR_PASSWORD || 'Operator@UniTransfer2026!';
 
