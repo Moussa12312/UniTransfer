@@ -11,21 +11,27 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { NotificationCategory } from '@prisma/client';
+import { NotificationCategory, UserRole } from '@prisma/client';
 import { Request } from 'express';
 import {
   AuthenticatedUser,
   CurrentUser,
 } from '../../common/decorators/current-user.decorator';
+import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { RolesGuard } from '../../common/guards/roles.guard';
 import { NotificationsService } from './notifications.service';
+import { WhatsAppCloudService } from './whatsapp-cloud.service';
 
-@ApiTags('Notifications & Web Push')
+@ApiTags('Notifications, Web Push & WhatsApp')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('notifications')
 export class NotificationsController {
-  constructor(private readonly service: NotificationsService) {}
+  constructor(
+    private readonly service: NotificationsService,
+    private readonly whatsapp: WhatsAppCloudService,
+  ) {}
 
   @Get()
   list(
@@ -91,5 +97,17 @@ export class NotificationsController {
   @Post('push/test')
   testPush(@CurrentUser() user: AuthenticatedUser) {
     return this.service.sendTestPush(user.id);
+  }
+
+  @Roles(UserRole.OWNER, UserRole.SUPER_ADMIN)
+  @Get('whatsapp/status')
+  whatsappStatus() {
+    return this.whatsapp.getStatusOverview();
+  }
+
+  @Roles(UserRole.OWNER, UserRole.SUPER_ADMIN)
+  @Post('whatsapp/test')
+  whatsappTest(@Body('phone') phone: string) {
+    return this.whatsapp.sendTestMessage(phone);
   }
 }

@@ -9,6 +9,7 @@ import {
   KeyRound,
   LockOpen,
   LogOut,
+  MessageCircle,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -91,9 +92,50 @@ export default function SuperAdminPage() {
   const [mfaCode, setMfaCode] = useState('');
   const [mfaDisablePwd, setMfaDisablePwd] = useState('');
 
+  // Test Meta WhatsApp Cloud API
+  const [waTestPhone, setWaTestPhone] = useState('');
+
   const { data: overview } = useQuery({
     queryKey: ['superadmin-overview'],
     queryFn: () => apiFetch<OverviewResponse>('/superadmin/overview'),
+  });
+
+  const { data: waStatus } = useQuery({
+    queryKey: ['superadmin-whatsapp-status'],
+    queryFn: () =>
+      apiFetch<{
+        configured: boolean;
+        mode: 'template' | 'text';
+        apiVersion: string;
+        counts: { sent: number; failed: number; skipped: number };
+        recentLogs: Array<{
+          id: string;
+          recipient: string;
+          templateCode: string;
+          status: string;
+          errorMessage: string | null;
+          createdAt: string;
+        }>;
+      }>('/notifications/whatsapp/status'),
+  });
+
+  const testWhatsApp = useMutation({
+    mutationFn: () =>
+      apiFetch<{ status: string; providerRef?: string; error?: string }>(
+        '/notifications/whatsapp/test',
+        {
+          method: 'POST',
+          body: JSON.stringify({ phone: waTestPhone }),
+        },
+      ),
+    onSuccess: (res) => {
+      setBanner(
+        res.status === 'SENT'
+          ? `Message WhatsApp de test envoyé (${res.providerRef ?? 'OK'}).`
+          : `Test WhatsApp (${res.status}) : ${res.error ?? 'Vérifiez vos clés Meta dans .env.'}`,
+      );
+      void qc.invalidateQueries({ queryKey: ['superadmin-whatsapp-status'] });
+    },
   });
 
   const { data: owners = [], isLoading: loadingOwners } = useQuery({
@@ -237,7 +279,8 @@ export default function SuperAdminPage() {
     runExpiry.error ||
     setupMfa.error ||
     enableMfa.error ||
-    disableMfa.error;
+    disableMfa.error ||
+    testWhatsApp.error;
 
   return (
     <AppShell requiredRole="SUPER_ADMIN">
@@ -544,6 +587,66 @@ export default function SuperAdminPage() {
             )}
           </div>
         </div>
+
+        {/* Meta WhatsApp Cloud API — Envoi automatique expediteur + beneficiaire */}
+        <section className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4 shadow-xs">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <div className="flex items-center gap-2 font-bold text-[#0a2558]">
+              <MessageCircle className="h-5 w-5 text-emerald-600" />
+              Meta WhatsApp Cloud API (Envoi automatique Expéditeur & Bénéficiaire)
+            </div>
+            <span
+              className={`px-3 py-1 rounded-full text-xs font-bold ${
+                waStatus?.configured
+                  ? 'bg-emerald-100 text-emerald-800'
+                  : 'bg-amber-100 text-amber-800'
+              }`}
+            >
+              {waStatus?.configured
+                ? `Actif (${waStatus.apiVersion} • mode ${waStatus.mode})`
+                : 'En attente des clés Meta (.env)'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-3 gap-3">
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-100 text-xs">
+              <div className="text-emerald-700">Envoyés (SENT)</div>
+              <div className="text-lg font-extrabold text-emerald-800">
+                {waStatus?.counts.sent ?? 0}
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-100 text-xs">
+              <div className="text-amber-700">Ignorés (SKIPPED)</div>
+              <div className="text-lg font-extrabold text-amber-800">
+                {waStatus?.counts.skipped ?? 0}
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-100 text-xs">
+              <div className="text-rose-700">Échecs (FAILED)</div>
+              <div className="text-lg font-extrabold text-rose-800">
+                {waStatus?.counts.failed ?? 0}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-2.5 bg-slate-50 p-4 rounded-xl">
+            <input
+              type="tel"
+              placeholder="Tester vers un numéro WhatsApp (ex: +22370000001)"
+              value={waTestPhone}
+              onChange={(e) => setWaTestPhone(e.target.value)}
+              className="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+            />
+            <button
+              type="button"
+              disabled={!waTestPhone.trim() || testWhatsApp.isPending}
+              onClick={() => testWhatsApp.mutate()}
+              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer shrink-0"
+            >
+              {testWhatsApp.isPending ? 'Envoi...' : 'Tester WhatsApp'}
+            </button>
+          </div>
+        </section>
 
         {/* Securite MFA du compte Super Admin */}
         <section

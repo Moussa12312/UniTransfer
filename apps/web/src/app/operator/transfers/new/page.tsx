@@ -2,7 +2,7 @@
 
 import React, { useMemo, useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { CheckCircle2, FileText, Send } from 'lucide-react';
+import { CheckCircle2, FileText, MessageCircle, Send } from 'lucide-react';
 import { formatMoneyDisplay, majorToMinor } from '@unitransfer/shared';
 import { AppShell } from '@/components/AppShell';
 import { useAuth } from '@/components/providers';
@@ -148,6 +148,21 @@ export default function NewTransferPage() {
   });
 
   if (createMutation.isSuccess && createMutation.data) {
+    const cleanPhone = (raw: string) => raw.replace(/[^\d]/g, '');
+    const netText = quoteMutation.data
+      ? formatMoneyDisplay(
+          quoteMutation.data.netPayoutDestinationMinor,
+          quoteMutation.data.destinationCurrency.decimals,
+          quoteMutation.data.destinationCurrency.symbol,
+        )
+      : '';
+    const senderWaText = encodeURIComponent(
+      `UniTransfer — Transfert enregistré\nRéférence : ${createMutation.data.reference}\nBénéficiaire : ${benefFirstName} ${benefLastName}\nMontant net à recevoir : ${netText}`,
+    );
+    const benefWaText = encodeURIComponent(
+      `UniTransfer — Vous avez reçu un transfert de ${senderFirstName} ${senderLastName}\nRéférence : ${createMutation.data.reference}\nMontant net à recevoir : ${netText}`,
+    );
+
     return (
       <AppShell requiredRole="OPERATOR" title="Transfert créé" showBackToHome>
         <div className="max-w-xl mx-auto bg-white rounded-3xl border border-emerald-200 p-7 text-center shadow-sm space-y-4">
@@ -161,10 +176,16 @@ export default function NewTransferPage() {
               {createMutation.data.reference}
             </strong>
           </p>
+          <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center justify-center gap-2">
+            <MessageCircle className="h-4 w-4 text-emerald-600 shrink-0" />
+            <span>
+              Messages WhatsApp automatiques déclenchés pour l&apos;expéditeur et le bénéficiaire.
+            </span>
+          </div>
           <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-xl p-3">
             Rappel : le reçu de création atteste la réception des fonds à l&apos;origine et ne constitue pas une preuve de paiement au bénéficiaire.
           </p>
-          <div className="flex items-center justify-center gap-3 pt-2">
+          <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
             <a
               href={getReceiptPdfUrl(createMutation.data.id)}
               target="_blank"
@@ -174,6 +195,28 @@ export default function NewTransferPage() {
               <FileText className="h-4 w-4" />
               Ouvrir le reçu PDF
             </a>
+            {cleanPhone(senderPhone) && (
+              <a
+                href={`https://wa.me/${cleanPhone(senderPhone)}?text=${senderWaText}`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700"
+              >
+                <MessageCircle className="h-4 w-4" />
+                WhatsApp Expéditeur
+              </a>
+            )}
+            {cleanPhone(benefPhone) && (
+              <a
+                href={`https://wa.me/${cleanPhone(benefPhone)}?text=${benefWaText}`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200 text-xs font-bold hover:bg-emerald-100"
+              >
+                <MessageCircle className="h-4 w-4" />
+                WhatsApp Bénéficiaire
+              </a>
+            )}
           </div>
         </div>
       </AppShell>

@@ -45,6 +45,7 @@ import {
 import { validateWithZod } from '../../common/utils/zod.util';
 import { AuditService } from '../audit/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { WhatsAppCloudService } from '../notifications/whatsapp-cloud.service';
 
 const QUOTE_TTL_MS = 5 * 60_000;
 
@@ -134,6 +135,7 @@ export class TransfersService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly notifications: NotificationsService,
+    private readonly whatsapp?: WhatsAppCloudService,
   ) {}
 
   private async computeQuote(
@@ -619,6 +621,31 @@ export class TransfersService {
 
       return transfer;
     });
+
+    // Envoi WhatsApp automatique POST-COMMIT (Meta Cloud API) a l'expediteur ET au beneficiaire
+    if (this.whatsapp && result.financialSnapshot) {
+      const totalPaidFormatted = formatMoneyDisplay(
+        quote.totalPaidOriginMinor,
+        quote.originCurrency.decimals,
+        quote.originCurrency.symbol,
+      );
+      const netPayoutFormatted = formatMoneyDisplay(
+        quote.netPayoutDestinationMinor,
+        quote.destinationCurrency.decimals,
+        quote.destinationCurrency.symbol,
+      );
+      this.whatsapp.dispatchTransferCreated({
+        reference: result.reference,
+        corridorName: corridor.name,
+        senderName: `${result.sender.firstName} ${result.sender.lastName}`,
+        senderPhone: result.sender.phone,
+        beneficiaryName: `${result.beneficiary.firstName} ${result.beneficiary.lastName}`,
+        beneficiaryPhone: result.beneficiary.phone,
+        totalPaidFormatted,
+        netPayoutFormatted,
+        isImmediatelyAvailable: result.status === TransferStatus.AVAILABLE_FOR_PAYOUT,
+      });
+    }
 
     return result;
   }
@@ -1211,7 +1238,7 @@ export class TransfersService {
       }
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const { payout, waDispatch } = await this.prisma.$transaction(async (tx) => {
       // 1. Verrou atomique pessimiste sur le transfert
       const lockTransfer = await tx.$queryRaw<Array<{ id: string }>>`
         SELECT id FROM "Transfer" WHERE id = ${transferId} FOR UPDATE
@@ -1634,8 +1661,27 @@ export class TransfersService {
         });
       }
 
-      return payout;
+      return {
+        payout,
+        waDispatch: {
+          reference: transfer.reference,
+          payoutReference: payoutRef,
+          senderName: `${transfer.sender.firstName} ${transfer.sender.lastName}`,
+          senderPhone: transfer.sender.phone,
+          beneficiaryName: `${transfer.beneficiary.firstName} ${transfer.beneficiary.lastName}`,
+          beneficiaryPhone: transfer.beneficiary.phone,
+          paidFormatted,
+          paymentMethodName: lockedAccount.paymentMethod.name,
+        },
+      };
     });
+
+    // Envoi WhatsApp automatique POST-COMMIT au beneficiaire ET a l'expediteur
+    if (this.whatsapp && waDispatch) {
+      this.whatsapp.dispatchTransferPaid(waDispatch);
+    }
+
+    return payout;
   }
 
   // ---------------- GENERATION DE RECU PDF (Section 13) ----------------

@@ -157,6 +157,7 @@ enum NotificationChannel {
   SMS
   EMAIL
   PUSH
+  WHATSAPP
 }
 
 enum DeliveryStatus {
