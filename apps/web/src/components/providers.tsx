@@ -11,7 +11,7 @@ export interface AuthUser {
   firstName: string;
   lastName: string;
   phone?: string | null;
-  role: 'OWNER' | 'OPERATOR';
+  role: 'SUPER_ADMIN' | 'OWNER' | 'OPERATOR';
   mfaEnabled?: boolean;
   operatorCode?: string | null;
   country?: { id: string; code: string; name: string; dialCode: string } | null;

@@ -22,6 +22,7 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
 import { OperatorsModule } from './modules/operators/operators.module';
 import { ReportingModule } from './modules/reporting/reporting.module';
 import { SchedulerModule } from './modules/scheduler/scheduler.module';
+import { SuperAdminModule } from './modules/superadmin/superadmin.module';
 import { TransfersModule } from './modules/transfers/transfers.module';
 
 @Controller('health')
@@ -74,6 +75,7 @@ class HealthController {
     LiquidityModule,
     ReportingModule,
     SchedulerModule,
+    SuperAdminModule,
   ],
   controllers: [HealthController],
   providers: [

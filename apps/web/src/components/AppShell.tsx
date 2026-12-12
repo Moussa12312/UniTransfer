@@ -18,10 +18,16 @@ import { useAuth } from './providers';
 import { apiFetch } from '@/lib/api';
 
 interface AppShellProps {
-  requiredRole: 'OWNER' | 'OPERATOR';
+  requiredRole: 'SUPER_ADMIN' | 'OWNER' | 'OPERATOR';
   title?: string;
   showBackToHome?: boolean;
   children: React.ReactNode;
+}
+
+function getHomeForRole(role: 'SUPER_ADMIN' | 'OWNER' | 'OPERATOR'): string {
+  if (role === 'SUPER_ADMIN') return '/superadmin';
+  if (role === 'OWNER') return '/owner';
+  return '/operator';
 }
 
 export function AppShell({
@@ -39,7 +45,7 @@ export function AppShell({
       if (!user) {
         router.replace('/login');
       } else if (user.role !== requiredRole) {
-        router.replace(user.role === 'OWNER' ? '/owner' : '/operator');
+        router.replace(getHomeForRole(user.role));
       }
     }
   }, [loading, user, requiredRole, router]);
@@ -67,11 +73,19 @@ export function AppShell({
     );
   }
 
-  const homeHref = requiredRole === 'OWNER' ? '/owner' : '/operator';
+  const homeHref = getHomeForRole(requiredRole);
   const notifHref =
-    requiredRole === 'OWNER' ? '/owner/notifications' : '/operator/notifications';
+    requiredRole === 'SUPER_ADMIN'
+      ? '/superadmin#security-logs'
+      : requiredRole === 'OWNER'
+        ? '/owner/notifications'
+        : '/operator/notifications';
   const profileHref =
-    requiredRole === 'OWNER' ? '/owner/settings' : '/operator/profile';
+    requiredRole === 'SUPER_ADMIN'
+      ? '/superadmin#mfa-security'
+      : requiredRole === 'OWNER'
+        ? '/owner/settings'
+        : '/operator/profile';
   const initials = `${user.firstName[0] ?? ''}${user.lastName[0] ?? ''}`.toUpperCase();
   const unreadCount = notifData?.unreadCount ?? 0;
 
@@ -117,6 +131,12 @@ export function AppShell({
               </div>
             )}
 
+            {requiredRole === 'SUPER_ADMIN' && (
+              <span className="hidden sm:inline-flex items-center gap-1.5 bg-violet-500/30 border border-violet-300/40 px-3 py-1 rounded-full text-xs font-semibold text-violet-100">
+                Espace Développeur • Super Admin
+              </span>
+            )}
+
             {requiredRole === 'OWNER' && (
               <span className="hidden sm:inline-flex items-center gap-1.5 bg-blue-500/25 border border-blue-300/30 px-3 py-1 rounded-full text-xs font-semibold text-blue-100">
                 Supervision Globale
@@ -150,7 +170,11 @@ export function AppShell({
                   {user.firstName} {user.lastName}
                 </div>
                 <div className="text-xs text-blue-200">
-                  {user.role === 'OWNER' ? 'Propriétaire' : 'Opérateur'}
+                  {user.role === 'SUPER_ADMIN'
+                    ? 'Super Admin (Dev)'
+                    : user.role === 'OWNER'
+                      ? 'Propriétaire'
+                      : 'Opérateur'}
                 </div>
               </div>
             </Link>
@@ -257,7 +281,11 @@ export function AppShell({
             }`}
           >
             <UserIcon className="h-5 w-5" />
-            {requiredRole === 'OWNER' ? 'Paramètres' : 'Profil'}
+            {requiredRole === 'SUPER_ADMIN'
+              ? 'Sécurité'
+              : requiredRole === 'OWNER'
+                ? 'Paramètres'
+                : 'Profil'}
           </Link>
         </div>
       </nav>

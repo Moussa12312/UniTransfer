@@ -19,5 +19,5 @@ export function middleware(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ['/owner/:path*', '/operator/:path*'],
+  matcher: ['/superadmin/:path*', '/owner/:path*', '/operator/:path*'],
 };

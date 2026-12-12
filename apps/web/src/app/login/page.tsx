@@ -27,7 +27,13 @@ export default function LoginPage() {
         password,
         mfaRequired ? mfaCode.trim() : undefined,
       );
-      router.replace(user.role === 'OWNER' ? '/owner' : '/operator');
+      router.replace(
+        user.role === 'SUPER_ADMIN'
+          ? '/superadmin'
+          : user.role === 'OWNER'
+            ? '/owner'
+            : '/operator',
+      );
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.code === 'MFA_REQUIRED' || err.code === 'MFA_INVALID') {
@@ -61,7 +67,7 @@ export default function LoginPage() {
               Connexion sécurisée
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Accédez à votre espace Propriétaire ou Opérateur.
+              Accédez à votre espace Super Admin, Propriétaire ou Opérateur.
             </p>
           </div>
 

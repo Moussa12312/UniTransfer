@@ -13,7 +13,13 @@ export default function RootPage() {
       if (!user) {
         router.replace('/login');
       } else {
-        router.replace(user.role === 'OWNER' ? '/owner' : '/operator');
+        router.replace(
+          user.role === 'SUPER_ADMIN'
+            ? '/superadmin'
+            : user.role === 'OWNER'
+              ? '/owner'
+              : '/operator',
+        );
       }
     }
   }, [loading, user, router]);

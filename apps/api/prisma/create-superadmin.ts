@@ -26,12 +26,12 @@ function generateStrongPassword(): string {
 
 async function main() {
   const email = (
-    process.env.SUPERADMIN_EMAIL || 'superadmin@unitransfer.local'
+    process.env.SUPERADMIN_EMAIL || 'chakirunisphereai@gmail.com'
   )
     .trim()
     .toLowerCase();
-  const firstName = (process.env.SUPERADMIN_FIRST_NAME || 'Super Admin').trim();
-  const lastName = (process.env.SUPERADMIN_LAST_NAME || 'Moussa Coulibaly').trim();
+  const firstName = (process.env.SUPERADMIN_FIRST_NAME || 'Moussa').trim();
+  const lastName = (process.env.SUPERADMIN_LAST_NAME || 'Coulibaly').trim();
   const phone = (process.env.SUPERADMIN_PHONE || '+22370000000').trim();
   const providedPassword = process.env.SUPERADMIN_PASSWORD?.trim();
   const password = providedPassword || generateStrongPassword();
@@ -49,7 +49,7 @@ async function main() {
       firstName,
       lastName,
       phone,
-      role: UserRole.OWNER,
+      role: UserRole.SUPER_ADMIN,
       status: AccountStatus.ACTIVE,
       failedLoginAttempts: 0,
       lockedUntil: null,
@@ -60,7 +60,7 @@ async function main() {
       firstName,
       lastName,
       phone,
-      role: UserRole.OWNER,
+      role: UserRole.SUPER_ADMIN,
       status: AccountStatus.ACTIVE,
     },
   });
@@ -68,7 +68,7 @@ async function main() {
   await prisma.auditLog.create({
     data: {
       actorId: user.id,
-      actorRole: UserRole.OWNER,
+      actorRole: UserRole.SUPER_ADMIN,
       action: 'SUPERADMIN_ACCOUNT_PROVISIONED',
       entityType: 'User',
       entityId: user.id,
