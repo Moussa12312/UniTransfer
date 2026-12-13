@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   ParseUUIDPipe,
@@ -10,7 +11,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { UserRole } from '@prisma/client';
+import { AccountStatus, UserRole } from '@prisma/client';
 import {
   AuthenticatedUser,
   CurrentUser,
@@ -34,6 +35,66 @@ export class SuperAdminController {
     return this.service.getPlatformOverview();
   }
 
+  @Get('geo-options')
+  geoOptions() {
+    return this.service.listGeoOptions();
+  }
+
+  // ---- Gestion globale des comptes (OWNER, OPERATOR, SUPER_ADMIN) ----
+  @Get('users')
+  listUsers(
+    @Query('role') role?: UserRole,
+    @Query('status') status?: AccountStatus,
+    @Query('search') search?: string,
+  ) {
+    return this.service.listUsers({ role, status, search });
+  }
+
+  @Patch('users/:id')
+  updateUser(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.service.updateUserAccount(id, body, user);
+  }
+
+  @Patch('users/:id/status')
+  updateUserStatus(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.service.updateOwnerStatus(id, body, user, false);
+  }
+
+  @Post('users/:id/unlock')
+  unlockUser(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.service.unlockAccount(id, body, user, false);
+  }
+
+  @Post('users/:id/reset-password')
+  resetUserPassword(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.service.resetAccountPassword(id, body, user, false);
+  }
+
+  @Post('users/:id/revoke-sessions')
+  revokeUserSessions(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.service.revokeAccountSessions(id, user, false);
+  }
+
+  // ---- Routes dediees Proprietaires (retrocompatibles) ----
   @Get('owners')
   listOwners() {
     return this.service.listOwners();
@@ -50,7 +111,7 @@ export class SuperAdminController {
     @Body() body: unknown,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.service.updateOwnerStatus(id, body, user);
+    return this.service.updateOwnerStatus(id, body, user, true);
   }
 
   @Post('owners/:id/unlock')
@@ -59,7 +120,7 @@ export class SuperAdminController {
     @Body() body: unknown,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.service.unlockOwner(id, body, user);
+    return this.service.unlockAccount(id, body, user, true);
   }
 
   @Post('owners/:id/reset-password')
@@ -68,7 +129,7 @@ export class SuperAdminController {
     @Body() body: unknown,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.service.resetOwnerPassword(id, body, user);
+    return this.service.resetAccountPassword(id, body, user, true);
   }
 
   @Post('owners/:id/revoke-sessions')
@@ -76,12 +137,37 @@ export class SuperAdminController {
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.service.revokeOwnerSessions(id, user);
+    return this.service.revokeAccountSessions(id, user, true);
+  }
+
+  // ---- Sessions actives & Journaux ----
+  @Get('sessions')
+  listSessions(@Query('limit') limit?: string) {
+    return this.service.listActiveSessions(parseLimit(limit, 60, 200));
+  }
+
+  @Delete('sessions/:id')
+  revokeSingleSession(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.service.revokeSingleSession(id, user);
   }
 
   @Get('security-events')
   securityEvents(@Query('limit') limit?: string) {
     return this.service.listSecurityEvents(parseLimit(limit, 50, 200));
+  }
+
+  @Get('audit-logs')
+  auditLogs(
+    @Query('search') search?: string,
+    @Query('limit') limit?: string,
+  ) {
+    return this.service.listAuditLogs({
+      search,
+      limit: parseLimit(limit, 60, 200),
+    });
   }
 
   @Post('maintenance/run-expiry')

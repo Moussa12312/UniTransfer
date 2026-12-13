@@ -138,4 +138,67 @@ describe('SuperAdminService — Espace Développeur & Gestion des Propriétaires
       service.updateOwnerStatus('op-1', { status: AccountStatus.SUSPENDED }, superAdmin),
     ).rejects.toThrow(NotFoundException);
   });
+
+  it('modifie un compte (nom, e-mail, téléphone, statut, resetMfa) et révoque les sessions si e-mail changé', async () => {
+    const revokeSessions = vi.fn().mockResolvedValue({ count: 1 });
+    const updateUser = vi.fn().mockResolvedValue({
+      id: 'owner-1',
+      firstName: 'Modibo',
+      lastName: 'Keita',
+      email: 'modibo@unitransfer.com',
+      phone: '+22370009999',
+      role: UserRole.OWNER,
+      status: AccountStatus.ACTIVE,
+      countryId: null,
+      agencyId: null,
+      mfaEnabled: false,
+      passwordHash: 'hidden',
+      mfaSecretEncrypted: null,
+    });
+    const txMock = {
+      user: { update: updateUser },
+      userSession: { updateMany: revokeSessions },
+    };
+
+    const service = new SuperAdminService(
+      {
+        user: {
+          findUnique: vi
+            .fn()
+            .mockResolvedValueOnce({
+              id: 'owner-1',
+              firstName: 'Moussa',
+              lastName: 'Coulibaly',
+              email: 'owner@unitransfer.local',
+              phone: '+22370000001',
+              role: UserRole.OWNER,
+              status: AccountStatus.ACTIVE,
+              countryId: null,
+              agencyId: null,
+              mfaEnabled: true,
+            })
+            .mockResolvedValueOnce(null), // email collision check
+        },
+        $transaction: vi.fn((cb: (tx: unknown) => Promise<unknown>) => cb(txMock)),
+      } as never,
+      { log: vi.fn() } as never,
+      {} as never,
+    );
+
+    const res = await service.updateUserAccount(
+      'owner-1',
+      {
+        firstName: 'Modibo',
+        lastName: 'Keita',
+        email: 'Modibo@UniTransfer.com',
+        phone: '+22370009999',
+        resetMfa: true,
+      },
+      superAdmin,
+    );
+
+    expect(res.email).toBe('modibo@unitransfer.com');
+    expect(res.mfaEnabled).toBe(false);
+    expect(revokeSessions).toHaveBeenCalled();
+  });
 });
