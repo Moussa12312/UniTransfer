@@ -2,10 +2,20 @@
 
 import React, { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Banknote, CheckCircle2, FileText, QrCode, Search } from 'lucide-react';
+import { Banknote, CheckCircle2, ClipboardCheck, FileText, QrCode, Search } from 'lucide-react';
 import { formatMoneyDisplay } from '@unitransfer/shared';
 import { AppShell } from '@/components/AppShell';
-import { ApiError, apiFetch, getReceiptPdfUrl } from '@/lib/api';
+import { ApiError, apiFetch, getReceiptPdfUrl, getTicketPdfUrl } from '@/lib/api';
+
+const STATUS_LABELS_FR: Record<string, string> = {
+  AVAILABLE_FOR_PAYOUT: 'Disponible pour retrait',
+  TICKET_ISSUED: 'Ticket émis (à valider)',
+  TICKET_VALIDATED: 'Ticket validé (prêt)',
+  PAID: 'Payé',
+  UNDER_REVIEW: 'En vérification',
+  CANCELLED: 'Annulé',
+  PENDING_DESTINATION_SETTLEMENT: 'En attente règlement',
+};
 
 interface TransferRow {
   id: string;
@@ -74,12 +84,27 @@ export default function OperatorPayoutsPage() {
 
   const issueTicketMutation = useMutation({
     mutationFn: (transferId: string) =>
-      apiFetch<{ code: string; qrDataUrl: string }>(
+      apiFetch<{ code: string; qrDataUrl: string; expiresAt?: string }>(
         `/transfers/${transferId}/tickets`,
         { method: 'POST' },
       ),
     onSuccess: (res) => {
       setIssuedQr(res);
+      setSelected((prev) => (prev ? { ...prev, status: 'TICKET_ISSUED' } : prev));
+      payoutMutation.reset();
+      void qc.invalidateQueries({ queryKey: ['operator-payout-search'] });
+    },
+  });
+
+  const validateIssuedTicketMutation = useMutation({
+    mutationFn: (code: string) =>
+      apiFetch('/transfers/tickets/validate', {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      }),
+    onSuccess: () => {
+      setSelected((prev) => (prev ? { ...prev, status: 'TICKET_VALIDATED' } : prev));
+      payoutMutation.reset();
       void qc.invalidateQueries({ queryKey: ['operator-payout-search'] });
     },
   });
@@ -187,7 +212,7 @@ export default function OperatorPayoutsPage() {
                               : 'bg-slate-100 text-slate-700'
                         }`}
                       >
-                        {t.status}
+                        {STATUS_LABELS_FR[t.status] ?? t.status}
                       </span>
                     </div>
                   </button>
@@ -222,9 +247,20 @@ export default function OperatorPayoutsPage() {
             </div>
           ) : (
             <div className="space-y-3.5">
-              <div className="p-3 rounded-xl bg-slate-50 text-xs space-y-1">
-                <div className="font-mono font-bold text-[#0a2558]">
-                  {selected.reference}
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono font-bold text-[#0a2558]">
+                    {selected.reference}
+                  </span>
+                  <a
+                    href={getReceiptPdfUrl(selected.id)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-[#0a2558] font-bold hover:bg-blue-50"
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    Reçu PDF
+                  </a>
                 </div>
                 <div>
                   Bénéficiaire :{' '}
@@ -232,7 +268,12 @@ export default function OperatorPayoutsPage() {
                     {selected.beneficiary.firstName} {selected.beneficiary.lastName}
                   </strong>
                 </div>
-                <div>Statut : {selected.status}</div>
+                <div>
+                  Statut :{' '}
+                  <strong className="text-[#0a2558]">
+                    {STATUS_LABELS_FR[selected.status] ?? selected.status}
+                  </strong>
+                </div>
               </div>
 
               {selected.status === 'AVAILABLE_FOR_PAYOUT' && (
@@ -240,32 +281,70 @@ export default function OperatorPayoutsPage() {
                   type="button"
                   onClick={() => issueTicketMutation.mutate(selected.id)}
                   disabled={issueTicketMutation.isPending}
-                  className="w-full py-2 rounded-xl border border-orange-300 bg-orange-50 text-orange-800 text-xs font-bold flex items-center justify-center gap-2 hover:bg-orange-100 cursor-pointer"
+                  className="w-full py-2.5 rounded-xl border border-orange-300 bg-orange-50 text-orange-800 text-xs font-bold flex items-center justify-center gap-2 hover:bg-orange-100 cursor-pointer"
                 >
                   <QrCode className="h-4 w-4" />
                   Émettre un ticket de retrait (QR)
                 </button>
               )}
 
-              {issuedQr && (
-                <div className="p-3 rounded-xl border border-orange-200 bg-white text-center space-y-2">
-                  <div className="text-xs font-bold text-orange-700">
-                    Ticket émis : <span className="font-mono">{issuedQr.code}</span>
+              {(issuedQr || selected.status === 'TICKET_ISSUED') && (
+                <div className="rounded-2xl border-2 border-orange-300 bg-gradient-to-b from-orange-50/70 to-white p-4 text-center space-y-2.5 shadow-xs">
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-orange-100 text-orange-800 text-[10px] font-bold uppercase tracking-wide">
+                    Ticket d&apos;autorisation de retrait
                   </div>
-                  <img
-                    src={issuedQr.qrDataUrl}
-                    alt="QR Code Ticket"
-                    className="w-36 h-36 mx-auto"
-                  />
-                  <p className="text-[11px] text-slate-500">
+                  {issuedQr && (
+                    <>
+                      <div className="font-mono text-base font-extrabold text-[#0a2558] tracking-wider">
+                        {issuedQr.code}
+                      </div>
+                      <img
+                        src={issuedQr.qrDataUrl}
+                        alt="QR Code Ticket"
+                        className="w-40 h-40 mx-auto rounded-xl border border-slate-200 bg-white p-1.5"
+                      />
+                    </>
+                  )}
+                  <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
                     Autorisation de retrait uniquement — ne prouve pas le paiement.
                   </p>
+                  <div className="flex flex-col gap-2 pt-1">
+                    <a
+                      href={getTicketPdfUrl(selected.id)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="w-full py-2 rounded-xl bg-[#0a2558] text-white text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-[#14377a]"
+                    >
+                      <FileText className="h-4 w-4" />
+                      Télécharger / Imprimer le Ticket PDF
+                    </a>
+                    {issuedQr && selected.status === 'TICKET_ISSUED' && (
+                      <button
+                        type="button"
+                        disabled={validateIssuedTicketMutation.isPending}
+                        onClick={() => validateIssuedTicketMutation.mutate(issuedQr.code)}
+                        className="w-full py-2 rounded-xl bg-gradient-to-r from-[#ff9f1a] to-[#eb6f05] text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <ClipboardCheck className="h-4 w-4" />
+                        {validateIssuedTicketMutation.isPending
+                          ? 'Validation...'
+                          : 'Valider la présentation de ce ticket'}
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 
-              {payoutMutation.error && (
+              {selected.status === 'TICKET_ISSUED' && !issuedQr && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                  Un ticket est déjà émis pour ce transfert. Validez-le d&apos;abord dans{' '}
+                  <strong>Valider un ticket</strong> avant de remettre les fonds.
+                </div>
+              )}
+
+              {(payoutMutation.error || validateIssuedTicketMutation.error) && (
                 <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
-                  {(payoutMutation.error as ApiError).message}
+                  {((payoutMutation.error || validateIssuedTicketMutation.error) as ApiError).message}
                 </div>
               )}
 
@@ -354,7 +433,8 @@ export default function OperatorPayoutsPage() {
                   !paymentMethodId ||
                   !idVerified ||
                   payoutMutation.isPending ||
-                  selected.status === 'PAID'
+                  (selected.status !== 'AVAILABLE_FOR_PAYOUT' &&
+                    selected.status !== 'TICKET_VALIDATED')
                 }
                 onClick={() => payoutMutation.mutate()}
                 className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#22c55e] to-[#129b47] text-white font-bold text-sm flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"

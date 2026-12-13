@@ -1,4 +1,3 @@
-import * as fs from 'fs';
 import {
   BadRequestException,
   ConflictException,
@@ -25,7 +24,6 @@ import {
   TRANSFER_STATUS,
   TICKET_STATUS,
 } from '@unitransfer/shared';
-import PDFDocument from 'pdfkit';
 import * as QRCode from 'qrcode';
 import { z } from 'zod';
 import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
@@ -46,6 +44,10 @@ import { validateWithZod } from '../../common/utils/zod.util';
 import { AuditService } from '../audit/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { WhatsAppCloudService } from '../notifications/whatsapp-cloud.service';
+import {
+  buildTransferReceiptPdf,
+  buildWithdrawalTicketPdf,
+} from './receipt-pdf.builder';
 
 const QUOTE_TTL_MS = 5 * 60_000;
 
@@ -114,19 +116,6 @@ function maskIdNumber(value: string | null | undefined): string | null {
   const trimmed = plain.trim();
   if (trimmed.length <= 4) return '****';
   return `${'*'.repeat(Math.min(trimmed.length - 4, 8))}${trimmed.slice(-4)}`;
-}
-
-function findUnicodeFontPath(): string | null {
-  const candidates = [
-    'C:\\Windows\\Fonts\\segoeui.ttf',
-    'C:\\Windows\\Fonts\\arial.ttf',
-    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
-    '/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf',
-  ];
-  for (const p of candidates) {
-    if (fs.existsSync(p)) return p;
-  }
-  return null;
 }
 
 @Injectable()
@@ -1674,7 +1663,7 @@ export class TransfersService {
     return payout;
   }
 
-  // ---------------- GENERATION DE RECU PDF (Section 13) ----------------
+  // ---------------- GENERATION DE RECU PDF PREMIUM (Section 13) ----------------
   async generateReceiptPdf(
     transferId: string,
     user: AuthenticatedUser,
@@ -1684,106 +1673,76 @@ export class TransfersService {
     if (!snap) throw new BadRequestException('Instantané financier absent');
 
     const safeRef = transfer.reference.replace(/[^A-Za-z0-9_-]/g, '');
-    const filename = `receipt-${safeRef || 'transfer'}.pdf`;
+    const isPaid = transfer.status === TransferStatus.PAID && Boolean(transfer.payout);
+    const filename = `${isPaid ? 'recu-paiement' : 'recu-transfert'}-${safeRef || 'transfer'}.pdf`;
 
     const [originCur, destCur] = await Promise.all([
       this.prisma.currency.findUniqueOrThrow({ where: { code: snap.originCurrencyCode } }),
       this.prisma.currency.findUniqueOrThrow({ where: { code: snap.destinationCurrencyCode } }),
     ]);
 
-    const buffer = await new Promise<Buffer>((resolve, reject) => {
-      const doc = new PDFDocument({ size: 'A4', margin: 48 });
-      const unicodeFont = findUnicodeFontPath();
-      if (unicodeFont) {
-        doc.registerFont('UniSans', unicodeFont);
-        doc.font('UniSans');
-      }
-      const chunks: Buffer[] = [];
-      doc.on('data', (chunk: Buffer) => chunks.push(chunk));
-      doc.on('end', () => resolve(Buffer.concat(chunks)));
-      doc.on('error', reject);
+    const buffer = await buildTransferReceiptPdf(
+      {
+        ...transfer,
+        financialSnapshot: snap,
+      },
+      originCur,
+      destCur,
+    );
 
-      const isPaid = transfer.status === TransferStatus.PAID && transfer.payout;
+    return { buffer, filename };
+  }
 
-      // En-tete UniTransfer
-      doc.rect(0, 0, doc.page.width, 82).fill('#0A2558');
-      doc
-        .fillColor('#FFFFFF')
-        .fontSize(20)
-        .text('UniTransfer', 48, 24)
-        .fontSize(10)
-        .text('Plateforme Internationale de Transferts d’Argent', 48, 48);
+  // ---------------- GENERATION DE TICKET DE RETRAIT PDF (Section 8) ----------------
+  async generateTicketPdf(
+    transferId: string,
+    user: AuthenticatedUser,
+  ): Promise<{ buffer: Buffer; filename: string }> {
+    const transfer = await this.getTransferById(transferId, user);
+    const snap = transfer.financialSnapshot;
+    if (!snap) throw new BadRequestException('Instantané financier absent');
 
-      doc
-        .fontSize(13)
-        .text(
-          isPaid ? 'REÇU DE PAIEMENT' : 'REÇU DE CRÉATION DE TRANSFERT',
-          320,
-          30,
-          { align: 'right', width: 225 },
-        );
-
-      doc.fillColor('#111827').moveDown(4);
-      doc.fontSize(11).text(`Référence transfert : ${transfer.reference}`);
-      doc.text(`Date d'émission : ${transfer.createdAt.toISOString()}`);
-      doc.text(`Statut actuel : ${transfer.status}`);
-      doc.text(`Corridor : ${transfer.corridor.name}`);
-      doc.text(
-        `Agence d'origine : ${transfer.originAgency.name} (${transfer.originOperator.firstName} ${transfer.originOperator.lastName})`,
-      );
-      doc.moveDown();
-
-      doc.fontSize(12).fillColor('#0A2558').text('Expéditeur & Bénéficiaire');
-      doc.fillColor('#111827').fontSize(10);
-      doc.text(
-        `Expéditeur : ${transfer.sender.firstName} ${transfer.sender.lastName} — ${transfer.sender.phone}`,
-      );
-      doc.text(
-        `Bénéficiaire : ${transfer.beneficiary.firstName} ${transfer.beneficiary.lastName} — ${transfer.beneficiary.phone}`,
-      );
-      doc.moveDown();
-
-      doc.fontSize(12).fillColor('#0A2558').text('Détail Financier (Instantané Figé)');
-      doc.fillColor('#111827').fontSize(10);
-      doc.text(
-        `Montant principal : ${formatMoneyDisplay(snap.principalOriginMinor, originCur.decimals, originCur.symbol)}`,
-      );
-      doc.text(
-        `Frais facturés : ${formatMoneyDisplay(snap.feeOriginMinor, originCur.decimals, originCur.symbol)}`,
-      );
-      doc.text(
-        `Total payé par l'expéditeur : ${formatMoneyDisplay(snap.totalPaidOriginMinor, originCur.decimals, originCur.symbol)}`,
-      );
-      doc.text(`Moyen de collecte origine : ${transfer.originPaymentMethod.name}`);
-      doc.text(`Taux appliqué : 1 ${originCur.code} = ${snap.exchangeRate.toString()} ${destCur.code}`);
-      doc
-        .fontSize(12)
-        .text(
-          `Montant net à recevoir : ${formatMoneyDisplay(snap.netPayoutDestMinor, destCur.decimals, destCur.symbol)}`,
-        );
-
-      if (isPaid && transfer.payout) {
-        doc.moveDown();
-        doc.fontSize(12).fillColor('#059669').text('Confirmation de Paiement');
-        doc.fillColor('#111827').fontSize(10);
-        doc.text(`Référence paiement : ${transfer.payout.reference}`);
-        doc.text(`Date de remise : ${transfer.payout.paidAt.toISOString()}`);
-        doc.text(`Moyen utilisé : ${transfer.payout.paymentMethod.name}`);
-        doc.text(
-          `Agence payeuse : ${transfer.payout.agency.name} (${transfer.payout.operator.firstName} ${transfer.payout.operator.lastName})`,
-        );
-      } else {
-        doc.moveDown(2);
-        doc
-          .fontSize(9)
-          .fillColor('#B45309')
-          .text(
-            'MENTION OBLIGATOIRE : Ce reçu de création atteste l’enregistrement du transfert à l’origine et ne constitue en aucun cas une preuve de paiement au bénéficiaire.',
-          );
-      }
-
-      doc.end();
+    const latestTicket = await this.prisma.withdrawalTicket.findFirst({
+      where: {
+        transferId: transfer.id,
+        status: {
+          in: [TicketStatus.VALID, TicketStatus.PRESENTED_VALIDATED],
+        },
+      },
+      include: {
+        issuerOperator: { select: { firstName: true, lastName: true } },
+      },
+      orderBy: { createdAt: 'desc' },
     });
+
+    if (!latestTicket) {
+      throw new NotFoundException(
+        'Aucun ticket de retrait actif trouvé pour ce transfert',
+      );
+    }
+
+    const destCur = await this.prisma.currency.findUniqueOrThrow({
+      where: { code: snap.destinationCurrencyCode },
+    });
+
+    const safeCode = latestTicket.code.replace(/[^A-Za-z0-9_-]/g, '');
+    const filename = `ticket-${safeCode || 'retrait'}.pdf`;
+
+    const buffer = await buildWithdrawalTicketPdf(
+      {
+        code: latestTicket.code,
+        status: latestTicket.status,
+        expiresAt: latestTicket.expiresAt,
+        createdAt: latestTicket.createdAt,
+        qrPayload: latestTicket.qrPayload,
+        issuerName: `${latestTicket.issuerOperator.firstName} ${latestTicket.issuerOperator.lastName}`,
+        transfer: {
+          ...transfer,
+          financialSnapshot: snap,
+        },
+      },
+      destCur,
+    );
 
     return { buffer, filename };
   }

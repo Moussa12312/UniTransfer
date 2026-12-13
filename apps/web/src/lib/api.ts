@@ -103,6 +103,10 @@ export function getReceiptPdfUrl(transferId: string): string {
   return `${API_BASE}/transfers/${transferId}/receipt.pdf`;
 }
 
+export function getTicketPdfUrl(transferId: string): string {
+  return `${API_BASE}/transfers/${transferId}/ticket.pdf`;
+}
+
 export function getExportCsvUrl(): string {
   return `${API_BASE}/dashboard/export/transfers.csv`;
 }
