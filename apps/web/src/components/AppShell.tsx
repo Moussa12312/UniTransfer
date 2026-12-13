@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
@@ -9,6 +9,7 @@ import {
   Bell,
   Home,
   LogOut,
+  Server,
   ShieldCheck,
   User as UserIcon,
   WifiOff,
@@ -39,6 +40,39 @@ export function AppShell({
   const { user, loading, isOffline, logout } = useAuth();
   const router = useRouter();
   const pathname = usePathname();
+  const [saTab, setSaTab] = useState<string>('owners');
+
+  useEffect(() => {
+    if (requiredRole !== 'SUPER_ADMIN' || typeof window === 'undefined') return;
+    const syncFromUrl = () => {
+      const t = new URLSearchParams(window.location.search).get('tab');
+      if (t) setSaTab(t);
+    };
+    const onTabChange = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      if (detail) setSaTab(detail);
+    };
+    syncFromUrl();
+    window.addEventListener('popstate', syncFromUrl);
+    window.addEventListener('ut:superadmin-tab', onTabChange);
+    return () => {
+      window.removeEventListener('popstate', syncFromUrl);
+      window.removeEventListener('ut:superadmin-tab', onTabChange);
+    };
+  }, [requiredRole]);
+
+  const navigateSuperAdminTab = (tab: string) => {
+    setSaTab(tab);
+    if (typeof window !== 'undefined') {
+      const url = `/superadmin?tab=${tab}`;
+      window.history.replaceState(null, '', url);
+      window.dispatchEvent(new CustomEvent('ut:superadmin-tab', { detail: tab }));
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+    if (pathname !== '/superadmin') {
+      router.push(`/superadmin?tab=${tab}`);
+    }
+  };
 
   useEffect(() => {
     if (!loading) {
@@ -76,13 +110,13 @@ export function AppShell({
   const homeHref = getHomeForRole(requiredRole);
   const notifHref =
     requiredRole === 'SUPER_ADMIN'
-      ? '/superadmin#security-logs'
+      ? '/superadmin?tab=security'
       : requiredRole === 'OWNER'
         ? '/owner/notifications'
         : '/operator/notifications';
   const profileHref =
     requiredRole === 'SUPER_ADMIN'
-      ? '/superadmin#mfa-security'
+      ? '/superadmin?tab=security'
       : requiredRole === 'OWNER'
         ? '/owner/settings'
         : '/operator/profile';
@@ -145,39 +179,64 @@ export function AppShell({
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3">
-            <Link
-              href={notifHref}
-              aria-label={`Notifications (${unreadCount} non lues)`}
-              className="relative p-2 rounded-full hover:bg-white/10 transition-colors"
-            >
-              <Bell className="h-5 w-5" />
-              {unreadCount > 0 && (
-                <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center">
-                  {unreadCount > 99 ? '99+' : unreadCount}
-                </span>
-              )}
-            </Link>
+            {requiredRole === 'SUPER_ADMIN' ? (
+              <button
+                type="button"
+                onClick={() => navigateSuperAdminTab('security')}
+                aria-label="Sécurité et journal Super Admin"
+                className="relative p-2 rounded-full hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                <Bell className="h-5 w-5" />
+              </button>
+            ) : (
+              <Link
+                href={notifHref}
+                aria-label={`Notifications (${unreadCount} non lues)`}
+                className="relative p-2 rounded-full hover:bg-white/10 transition-colors"
+              >
+                <Bell className="h-5 w-5" />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center">
+                    {unreadCount > 99 ? '99+' : unreadCount}
+                  </span>
+                )}
+              </Link>
+            )}
 
-            <Link
-              href={profileHref}
-              className="hidden md:flex items-center gap-2.5 pl-2 pr-3 py-1 rounded-full hover:bg-white/10 transition-colors"
-            >
-              <span className="h-9 w-9 rounded-full bg-blue-600 font-bold text-sm flex items-center justify-center">
-                {initials}
-              </span>
-              <div className="text-left leading-tight">
-                <div className="text-sm font-semibold">
-                  {user.firstName} {user.lastName}
+            {requiredRole === 'SUPER_ADMIN' ? (
+              <button
+                type="button"
+                onClick={() => navigateSuperAdminTab('security')}
+                className="hidden md:flex items-center gap-2.5 pl-2 pr-3 py-1 rounded-full hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                <span className="h-9 w-9 rounded-full bg-violet-600 font-bold text-sm flex items-center justify-center">
+                  {initials}
+                </span>
+                <div className="text-left leading-tight">
+                  <div className="text-sm font-semibold">
+                    {user.firstName} {user.lastName}
+                  </div>
+                  <div className="text-xs text-blue-200">Super Admin (Dev)</div>
                 </div>
-                <div className="text-xs text-blue-200">
-                  {user.role === 'SUPER_ADMIN'
-                    ? 'Super Admin (Dev)'
-                    : user.role === 'OWNER'
-                      ? 'Propriétaire'
-                      : 'Opérateur'}
+              </button>
+            ) : (
+              <Link
+                href={profileHref}
+                className="hidden md:flex items-center gap-2.5 pl-2 pr-3 py-1 rounded-full hover:bg-white/10 transition-colors"
+              >
+                <span className="h-9 w-9 rounded-full bg-blue-600 font-bold text-sm flex items-center justify-center">
+                  {initials}
+                </span>
+                <div className="text-left leading-tight">
+                  <div className="text-sm font-semibold">
+                    {user.firstName} {user.lastName}
+                  </div>
+                  <div className="text-xs text-blue-200">
+                    {user.role === 'OWNER' ? 'Propriétaire' : 'Opérateur'}
+                  </div>
                 </div>
-              </div>
-            </Link>
+              </Link>
+            )}
 
             <button
               type="button"
@@ -248,46 +307,79 @@ export function AppShell({
         aria-label="Navigation mobile"
         className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur border-t border-slate-200 shadow-lg safe-bottom-nav"
       >
-        <div className="grid grid-cols-3 h-14">
-          <Link
-            href={homeHref}
-            className={`flex flex-col items-center justify-center gap-1 text-xs font-medium ${
-              pathname === homeHref ? 'text-[#1d64f2]' : 'text-slate-500'
-            }`}
-          >
-            <Home className="h-5 w-5" />
-            Accueil
-          </Link>
-          <Link
-            href={notifHref}
-            className={`relative flex flex-col items-center justify-center gap-1 text-xs font-medium ${
-              pathname === notifHref ? 'text-[#1d64f2]' : 'text-slate-500'
-            }`}
-          >
-            <span className="relative">
-              <Bell className="h-5 w-5" />
-              {unreadCount > 0 && (
-                <span className="absolute -top-1 -right-2 min-w-[16px] h-[16px] px-1 rounded-full bg-red-500 text-white text-[9px] font-bold flex items-center justify-center">
-                  {unreadCount}
-                </span>
-              )}
-            </span>
-            Notifications
-          </Link>
-          <Link
-            href={profileHref}
-            className={`flex flex-col items-center justify-center gap-1 text-xs font-medium ${
-              pathname === profileHref ? 'text-[#1d64f2]' : 'text-slate-500'
-            }`}
-          >
-            <UserIcon className="h-5 w-5" />
-            {requiredRole === 'SUPER_ADMIN'
-              ? 'Sécurité'
-              : requiredRole === 'OWNER'
-                ? 'Paramètres'
-                : 'Profil'}
-          </Link>
-        </div>
+        {requiredRole === 'SUPER_ADMIN' ? (
+          <div className="grid grid-cols-3 h-14">
+            <button
+              type="button"
+              onClick={() => navigateSuperAdminTab('owners')}
+              className={`flex flex-col items-center justify-center gap-1 text-xs font-medium cursor-pointer ${
+                saTab === 'owners' ? 'text-[#1d64f2]' : 'text-slate-500'
+              }`}
+            >
+              <Home className="h-5 w-5" />
+              Propriétaires
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateSuperAdminTab('infrastructure')}
+              className={`flex flex-col items-center justify-center gap-1 text-xs font-medium cursor-pointer ${
+                saTab === 'infrastructure' || saTab === 'sessions' || saTab === 'integrations'
+                  ? 'text-[#1d64f2]'
+                  : 'text-slate-500'
+              }`}
+            >
+              <Server className="h-5 w-5" />
+              Infrastructure
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateSuperAdminTab('security')}
+              className={`flex flex-col items-center justify-center gap-1 text-xs font-medium cursor-pointer ${
+                saTab === 'security' ? 'text-[#1d64f2]' : 'text-slate-500'
+              }`}
+            >
+              <ShieldCheck className="h-5 w-5" />
+              Sécurité
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-3 h-14">
+            <Link
+              href={homeHref}
+              className={`flex flex-col items-center justify-center gap-1 text-xs font-medium ${
+                pathname === homeHref ? 'text-[#1d64f2]' : 'text-slate-500'
+              }`}
+            >
+              <Home className="h-5 w-5" />
+              Accueil
+            </Link>
+            <Link
+              href={notifHref}
+              className={`relative flex flex-col items-center justify-center gap-1 text-xs font-medium ${
+                pathname === notifHref ? 'text-[#1d64f2]' : 'text-slate-500'
+              }`}
+            >
+              <span className="relative">
+                <Bell className="h-5 w-5" />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-1 -right-2 min-w-[16px] h-[16px] px-1 rounded-full bg-red-500 text-white text-[9px] font-bold flex items-center justify-center">
+                    {unreadCount}
+                  </span>
+                )}
+              </span>
+              Notifications
+            </Link>
+            <Link
+              href={profileHref}
+              className={`flex flex-col items-center justify-center gap-1 text-xs font-medium ${
+                pathname === profileHref ? 'text-[#1d64f2]' : 'text-slate-500'
+              }`}
+            >
+              <UserIcon className="h-5 w-5" />
+              {requiredRole === 'OWNER' ? 'Paramètres' : 'Profil'}
+            </Link>
+          </div>
+        )}
       </nav>
     </div>
   );

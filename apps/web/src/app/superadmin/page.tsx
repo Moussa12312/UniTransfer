@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
@@ -118,6 +118,40 @@ export default function SuperAdminPage() {
 
   const [activeTab, setActiveTab] = useState<TabKey>('owners');
   const [banner, setBanner] = useState<string | null>(null);
+
+  const selectTab = (tab: TabKey) => {
+    setActiveTab(tab);
+    if (typeof window !== 'undefined') {
+      window.history.replaceState(null, '', `/superadmin?tab=${tab}`);
+      window.dispatchEvent(new CustomEvent('ut:superadmin-tab', { detail: tab }));
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const validTabs: TabKey[] = [
+      'owners',
+      'infrastructure',
+      'sessions',
+      'integrations',
+      'security',
+    ];
+    const applyFromUrl = () => {
+      const t = new URLSearchParams(window.location.search).get('tab') as TabKey | null;
+      if (t && validTabs.includes(t)) setActiveTab(t);
+    };
+    const onExternalTab = (e: Event) => {
+      const t = (e as CustomEvent<TabKey>).detail;
+      if (t && validTabs.includes(t)) setActiveTab(t);
+    };
+    applyFromUrl();
+    window.addEventListener('popstate', applyFromUrl);
+    window.addEventListener('ut:superadmin-tab', onExternalTab);
+    return () => {
+      window.removeEventListener('popstate', applyFromUrl);
+      window.removeEventListener('ut:superadmin-tab', onExternalTab);
+    };
+  }, []);
 
   // Filtres proprietaires
   const [statusFilter, setStatusFilter] = useState<string>('');
@@ -516,7 +550,7 @@ export default function SuperAdminPage() {
               <button
                 key={t.key}
                 type="button"
-                onClick={() => setActiveTab(t.key)}
+                onClick={() => selectTab(t.key)}
                 className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition cursor-pointer ${
                   active ? 'bg-[#0a2558] text-white shadow-xs' : 'text-slate-600 hover:bg-slate-100'
                 }`}
