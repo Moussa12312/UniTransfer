@@ -63,7 +63,10 @@ async function bootstrap() {
   }
 
   const port = Number(process.env.API_PORT || 4000);
-  await app.listen(port);
+  const server = await app.listen(port);
+  // Eviter ECONNRESET / socket hang up entre le proxy Next.js et Express (timeout > 60s)
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
   logger.log(`UniTransfer API listening on http://localhost:${port}/${prefix}`);
   if (swaggerEnabled) {
     logger.log(`Swagger docs available at http://localhost:${port}/api/docs`);

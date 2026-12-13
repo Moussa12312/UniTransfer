@@ -21,6 +21,9 @@ const CSP_HEADER = [
 const nextConfig: NextConfig = {
   transpilePackages: ['@unitransfer/shared'],
   reactStrictMode: true,
+  experimental: {
+    proxyTimeout: 60_000,
+  },
   allowedDevOrigins: [
     '*.ngrok-free.dev',
     '*.ngrok-free.app',
