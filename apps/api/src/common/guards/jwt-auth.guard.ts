@@ -41,10 +41,12 @@ export class JwtAuthGuard implements CanActivate {
       throw new UnauthorizedException('Jeton invalide ou expiré');
     }
 
-    const session = await this.prisma.userSession.findUnique({
-      where: { id: payload.sid },
-      include: { user: true },
-    });
+    const session = await this.prisma.runWithReconnect(() =>
+      this.prisma.userSession.findUnique({
+        where: { id: payload.sid },
+        include: { user: true },
+      }),
+    );
 
     if (
       !session ||

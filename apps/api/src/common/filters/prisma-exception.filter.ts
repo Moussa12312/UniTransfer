@@ -60,6 +60,15 @@ export class PrismaExceptionFilter implements ExceptionFilter {
           code: 'INVALID_IDENTIFIER',
           message: 'Identifiant invalide',
         });
+      case 'P1001':
+      case 'P1017':
+      case 'P2028':
+        this.logger.warn(`PrismaTransientError ${exception.code}: ${exception.message.split('\n')[0]}`);
+        return response.status(HttpStatus.SERVICE_UNAVAILABLE).json({
+          statusCode: HttpStatus.SERVICE_UNAVAILABLE,
+          code: 'DATABASE_TEMPORARILY_UNAVAILABLE',
+          message: 'Connexion base de données temporairement interrompue. Veuillez réessayer dans un instant.',
+        });
       default:
         this.logger.error(`PrismaKnownError ${exception.code}: ${exception.message}`);
         return response.status(HttpStatus.INTERNAL_SERVER_ERROR).json({

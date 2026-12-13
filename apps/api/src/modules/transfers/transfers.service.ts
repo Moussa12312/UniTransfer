@@ -523,53 +523,6 @@ export class TransfersService {
         },
       });
 
-      // Notifications & SMS traces (Section 6.7)
-      const netFormatted = formatMoneyDisplay(
-        quote.netPayoutDestinationMinor,
-        quote.destinationCurrency.decimals,
-        quote.destinationCurrency.symbol,
-      );
-
-      await this.notifications.logSmsNotification(
-        {
-          recipient: sender.phone,
-          templateCode: 'TRANSFER_CREATED_SENDER',
-          payloadSummary: `Ref ${transfer.reference} reçu. Montant net bénéficiaire: ${netFormatted}`,
-        },
-        tx,
-      );
-
-      await this.notifications.notifyAllOwners(
-        {
-          category: NotificationCategory.TRANSFER,
-          severity: NotificationSeverity.INFO,
-          title: `Nouveau transfert ${transfer.reference}`,
-          message: `${actor.firstName} ${actor.lastName} a créé un transfert (${corridor.name}) de ${netFormatted} net.`,
-          targetUrl: `/owner/transfers`,
-        },
-        tx,
-      );
-
-      // Notifier tous les operateurs du pays de destination (cloche + Web Push)
-      await this.notifications.notifyCountryOperators(
-        corridor.destinationCountryId,
-        {
-          category: NotificationCategory.TRANSFER,
-          severity:
-            initialStatus === TransferStatus.AVAILABLE_FOR_PAYOUT
-              ? NotificationSeverity.SUCCESS
-              : NotificationSeverity.INFO,
-          title:
-            initialStatus === TransferStatus.AVAILABLE_FOR_PAYOUT
-              ? `Nouveau transfert disponible (${transfer.reference})`
-              : `Nouveau transfert enregistré (${transfer.reference})`,
-          message: `Montant net à payer : ${netFormatted} (${corridor.name}).`,
-          targetUrl: '/operator/payouts',
-          excludeUserId: actor.id,
-        },
-        tx,
-      );
-
       await this.audit.log(
         {
           actorId: actor.id,
@@ -620,20 +573,50 @@ export class TransfersService {
       }
 
       return transfer;
-    });
+    }, { timeout: 25000, maxWait: 10000 });
 
-    // Envoi WhatsApp automatique POST-COMMIT (Meta Cloud API) a l'expediteur ET au beneficiaire
+    // Notifications, SMS & WhatsApp POST-COMMIT (ne bloque ni ne ralentit la transaction SQL — Audit H6/H9)
+    const netFormatted = formatMoneyDisplay(
+      quote.netPayoutDestinationMinor,
+      quote.destinationCurrency.decimals,
+      quote.destinationCurrency.symbol,
+    );
+    const totalPaidFormatted = formatMoneyDisplay(
+      quote.totalPaidOriginMinor,
+      quote.originCurrency.decimals,
+      quote.originCurrency.symbol,
+    );
+
+    void Promise.allSettled([
+      this.notifications.logSmsNotification({
+        recipient: result.sender.phone,
+        templateCode: 'TRANSFER_CREATED_SENDER',
+        payloadSummary: `Ref ${result.reference} reçu. Montant net bénéficiaire: ${netFormatted}`,
+      }),
+      this.notifications.notifyAllOwners({
+        category: NotificationCategory.TRANSFER,
+        severity: NotificationSeverity.INFO,
+        title: `Nouveau transfert ${result.reference}`,
+        message: `${actor.firstName} ${actor.lastName} a créé un transfert (${corridor.name}) de ${netFormatted} net.`,
+        targetUrl: `/owner/transfers`,
+      }),
+      this.notifications.notifyCountryOperators(corridor.destinationCountryId, {
+        category: NotificationCategory.TRANSFER,
+        severity:
+          initialStatus === TransferStatus.AVAILABLE_FOR_PAYOUT
+            ? NotificationSeverity.SUCCESS
+            : NotificationSeverity.INFO,
+        title:
+          initialStatus === TransferStatus.AVAILABLE_FOR_PAYOUT
+            ? `Nouveau transfert disponible (${result.reference})`
+            : `Nouveau transfert enregistré (${result.reference})`,
+        message: `Montant net à payer : ${netFormatted} (${corridor.name}).`,
+        targetUrl: '/operator/payouts',
+        excludeUserId: actor.id,
+      }),
+    ]);
+
     if (this.whatsapp && result.financialSnapshot) {
-      const totalPaidFormatted = formatMoneyDisplay(
-        quote.totalPaidOriginMinor,
-        quote.originCurrency.decimals,
-        quote.originCurrency.symbol,
-      );
-      const netPayoutFormatted = formatMoneyDisplay(
-        quote.netPayoutDestinationMinor,
-        quote.destinationCurrency.decimals,
-        quote.destinationCurrency.symbol,
-      );
       this.whatsapp.dispatchTransferCreated({
         reference: result.reference,
         corridorName: corridor.name,
@@ -642,7 +625,7 @@ export class TransfersService {
         beneficiaryName: `${result.beneficiary.firstName} ${result.beneficiary.lastName}`,
         beneficiaryPhone: result.beneficiary.phone,
         totalPaidFormatted,
-        netPayoutFormatted,
+        netPayoutFormatted: netFormatted,
         isImmediatelyAvailable: result.status === TransferStatus.AVAILABLE_FOR_PAYOUT,
       });
     }
@@ -1238,7 +1221,7 @@ export class TransfersService {
       }
     }
 
-    const { payout, waDispatch } = await this.prisma.$transaction(async (tx) => {
+    const { payout, postCommit } = await this.prisma.$transaction(async (tx) => {
       // 1. Verrou atomique pessimiste sur le transfert
       const lockTransfer = await tx.$queryRaw<Array<{ id: string }>>`
         SELECT id FROM "Transfer" WHERE id = ${transferId} FOR UPDATE
@@ -1537,79 +1520,24 @@ export class TransfersService {
         },
       });
 
-      // Alerte automatique si le solde passe sous le seuil bas configure
+      // Calcul des alertes & resumes pour dispatch POST-COMMIT (Audit H6/H9)
       const remainingAvailable = newBalance - lockedAccount.reservedBalanceMinor;
-      if (
+      const isLowBalance =
         lockedAccount.lowBalanceAlertMinor > 0n &&
-        remainingAvailable <= lockedAccount.lowBalanceAlertMinor
-      ) {
-        const remFormatted = formatMoneyDisplay(
-          remainingAvailable,
-          lockedAccount.currency.decimals,
-          lockedAccount.currency.symbol,
-        );
-        await this.notifications.notifyUser(
-          {
-            userId: actor.id,
-            category: NotificationCategory.ALERT_ANOMALY,
-            severity: NotificationSeverity.WARNING,
-            title: `Solde ${lockedAccount.paymentMethod.name} bas`,
-            message: `Seulement ${remFormatted} disponibles restants.`,
-            targetUrl: '/operator/cashbox',
-          },
-          tx,
-        );
-        await this.notifications.notifyAllOwners(
-          {
-            category: NotificationCategory.ALERT_ANOMALY,
-            severity: NotificationSeverity.WARNING,
-            title: `Caisse faible — ${actor.firstName} ${actor.lastName}`,
-            message: `${lockedAccount.paymentMethod.name} (${lockedAccount.currencyCode}) : ${remFormatted} restants.`,
-            targetUrl: '/owner/operators',
-          },
-          tx,
-        );
-      }
+        remainingAvailable <= lockedAccount.lowBalanceAlertMinor;
+      const remFormatted = isLowBalance
+        ? formatMoneyDisplay(
+            remainingAvailable,
+            lockedAccount.currency.decimals,
+            lockedAccount.currency.symbol,
+          )
+        : null;
 
       const paidFormatted = formatMoneyDisplay(
         snapshot.netPayoutDestMinor,
         lockedAccount.currency.decimals,
         lockedAccount.currency.symbol,
       );
-
-      await this.notifications.logSmsNotification(
-        {
-          recipient: transfer.beneficiary.phone,
-          templateCode: 'TRANSFER_PAID_BENEFICIARY',
-          payloadSummary: `Paiement confirmé (${transfer.reference}) : ${paidFormatted}`,
-        },
-        tx,
-      );
-
-      await this.notifications.notifyAllOwners(
-        {
-          category: NotificationCategory.PAYOUT,
-          severity: NotificationSeverity.SUCCESS,
-          title: `Transfert payé — ${transfer.reference}`,
-          message: `${paidFormatted} remis via ${lockedAccount.paymentMethod.name} par ${actor.firstName} ${actor.lastName}.`,
-          targetUrl: '/owner/transfers',
-        },
-        tx,
-      );
-
-      if (transfer.originOperatorId !== actor.id) {
-        await this.notifications.notifyUser(
-          {
-            userId: transfer.originOperatorId,
-            category: NotificationCategory.PAYOUT,
-            severity: NotificationSeverity.SUCCESS,
-            title: `Transfert ${transfer.reference} payé`,
-            message: `Paiement confirmé au bénéficiaire (${paidFormatted}).`,
-            targetUrl: '/operator/history',
-          },
-          tx,
-        );
-      }
 
       await this.audit.log(
         {
@@ -1663,22 +1591,84 @@ export class TransfersService {
 
       return {
         payout,
-        waDispatch: {
+        postCommit: {
           reference: transfer.reference,
           payoutReference: payoutRef,
+          originOperatorId: transfer.originOperatorId,
           senderName: `${transfer.sender.firstName} ${transfer.sender.lastName}`,
           senderPhone: transfer.sender.phone,
           beneficiaryName: `${transfer.beneficiary.firstName} ${transfer.beneficiary.lastName}`,
           beneficiaryPhone: transfer.beneficiary.phone,
           paidFormatted,
           paymentMethodName: lockedAccount.paymentMethod.name,
+          currencyCode: lockedAccount.currencyCode,
+          remFormatted,
         },
       };
-    });
+    }, { timeout: 25000, maxWait: 10000 });
 
-    // Envoi WhatsApp automatique POST-COMMIT au beneficiaire ET a l'expediteur
-    if (this.whatsapp && waDispatch) {
-      this.whatsapp.dispatchTransferPaid(waDispatch);
+    // Notifications, alertes solde bas, SMS & WhatsApp POST-COMMIT (H6/H9)
+    const notifTasks: Array<Promise<unknown>> = [
+      this.notifications.logSmsNotification({
+        recipient: postCommit.beneficiaryPhone,
+        templateCode: 'TRANSFER_PAID_BENEFICIARY',
+        payloadSummary: `Paiement confirmé (${postCommit.reference}) : ${postCommit.paidFormatted}`,
+      }),
+      this.notifications.notifyAllOwners({
+        category: NotificationCategory.PAYOUT,
+        severity: NotificationSeverity.SUCCESS,
+        title: `Transfert payé — ${postCommit.reference}`,
+        message: `${postCommit.paidFormatted} remis via ${postCommit.paymentMethodName} par ${actor.firstName} ${actor.lastName}.`,
+        targetUrl: '/owner/transfers',
+      }),
+    ];
+
+    if (postCommit.remFormatted) {
+      notifTasks.push(
+        this.notifications.notifyUser({
+          userId: actor.id,
+          category: NotificationCategory.ALERT_ANOMALY,
+          severity: NotificationSeverity.WARNING,
+          title: `Solde ${postCommit.paymentMethodName} bas`,
+          message: `Seulement ${postCommit.remFormatted} disponibles restants.`,
+          targetUrl: '/operator/cashbox',
+        }),
+        this.notifications.notifyAllOwners({
+          category: NotificationCategory.ALERT_ANOMALY,
+          severity: NotificationSeverity.WARNING,
+          title: `Caisse faible — ${actor.firstName} ${actor.lastName}`,
+          message: `${postCommit.paymentMethodName} (${postCommit.currencyCode}) : ${postCommit.remFormatted} restants.`,
+          targetUrl: '/owner/operators',
+        }),
+      );
+    }
+
+    if (postCommit.originOperatorId !== actor.id) {
+      notifTasks.push(
+        this.notifications.notifyUser({
+          userId: postCommit.originOperatorId,
+          category: NotificationCategory.PAYOUT,
+          severity: NotificationSeverity.SUCCESS,
+          title: `Transfert ${postCommit.reference} payé`,
+          message: `Paiement confirmé au bénéficiaire (${postCommit.paidFormatted}).`,
+          targetUrl: '/operator/history',
+        }),
+      );
+    }
+
+    void Promise.allSettled(notifTasks);
+
+    if (this.whatsapp) {
+      this.whatsapp.dispatchTransferPaid({
+        reference: postCommit.reference,
+        payoutReference: postCommit.payoutReference,
+        senderName: postCommit.senderName,
+        senderPhone: postCommit.senderPhone,
+        beneficiaryName: postCommit.beneficiaryName,
+        beneficiaryPhone: postCommit.beneficiaryPhone,
+        paidFormatted: postCommit.paidFormatted,
+        paymentMethodName: postCommit.paymentMethodName,
+      });
     }
 
     return payout;
