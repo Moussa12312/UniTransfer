@@ -61,11 +61,14 @@ export class WhatsAppCloudService {
     };
   }
 
-  async getStatusOverview() {
+  async getStatusOverview(superAdminPrivacyMode = false) {
     const cfg = this.getConfig();
     const [recentLogs, sentCount, failedCount, skippedCount] = await Promise.all([
       this.prisma.notificationDeliveryLog.findMany({
-        where: { channel: NotificationChannel.WHATSAPP },
+        where: {
+          channel: NotificationChannel.WHATSAPP,
+          ...(superAdminPrivacyMode ? { templateCode: 'WHATSAPP_TEST' } : {}),
+        },
         orderBy: { createdAt: 'desc' },
         take: 15,
       }),

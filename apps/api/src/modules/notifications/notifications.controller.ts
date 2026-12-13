@@ -101,8 +101,8 @@ export class NotificationsController {
 
   @Roles(UserRole.OWNER, UserRole.SUPER_ADMIN)
   @Get('whatsapp/status')
-  whatsappStatus() {
-    return this.whatsapp.getStatusOverview();
+  whatsappStatus(@CurrentUser() user: AuthenticatedUser) {
+    return this.whatsapp.getStatusOverview(user.role === UserRole.SUPER_ADMIN);
   }
 
   @Roles(UserRole.OWNER, UserRole.SUPER_ADMIN)

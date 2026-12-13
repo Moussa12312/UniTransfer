@@ -4,12 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import {
-  AccountStatus,
-  DisputeStatus,
-  TransferStatus,
-  UserRole,
-} from '@prisma/client';
+import { AccountStatus, UserRole } from '@prisma/client';
 import * as argon2 from 'argon2';
 import { z } from 'zod';
 import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
@@ -31,15 +26,12 @@ const createOwnerSchema = z.object({
     .max(128),
 });
 
-const updateUserAccountSchema = z.object({
+const updateOwnerSchema = z.object({
   firstName: z.string().trim().min(2, 'Prénom requis (2 car. min.)').max(80).optional(),
   lastName: z.string().trim().min(2, 'Nom requis (2 car. min.)').max(80).optional(),
   email: z.string().trim().email('Adresse e-mail invalide').max(150).optional(),
   phone: z.string().trim().min(6, 'Téléphone invalide').max(30).nullable().optional(),
   status: z.nativeEnum(AccountStatus).optional(),
-  role: z.enum([UserRole.OWNER, UserRole.OPERATOR]).optional(),
-  countryId: z.string().uuid().nullable().optional(),
-  agencyId: z.string().uuid().nullable().optional(),
   resetMfa: z.boolean().optional(),
   reason: z.string().trim().max(250).optional(),
 });
@@ -61,6 +53,12 @@ const unlockSchema = z.object({
   reason: z.string().trim().min(3, 'Un motif est requis').max(250).optional(),
 });
 
+/**
+ * Service Super Admin (Espace Developpeur).
+ * Cloisonnement strict de confidentialite :
+ * - Gere uniquement les comptes Proprietaires (OWNER) et l'infrastructure plateforme.
+ * - N'expose JAMAIS les operateurs, transferts, caisses ni activites metier des proprietaires.
+ */
 @Injectable()
 export class SuperAdminService {
   constructor(
@@ -71,11 +69,7 @@ export class SuperAdminService {
   ) {}
 
   async getPlatformOverview() {
-    const startOfToday = new Date();
-    startOfToday.setUTCHours(0, 0, 0, 0);
     const now = new Date();
-    const last24h = new Date(Date.now() - 24 * 3600 * 1000);
-
     const dbStart = Date.now();
     await this.prisma.$queryRaw`SELECT 1`;
     const dbLatencyMs = Date.now() - dbStart;
@@ -83,50 +77,31 @@ export class SuperAdminService {
     const [
       ownersTotal,
       ownersActive,
-      operatorsTotal,
-      operatorsActive,
-      countriesTotal,
-      agenciesTotal,
-      corridorsActive,
-      transfersTotal,
-      transfersPaid,
-      transfersToday,
-      openDisputesCount,
-      activeSessionsCount,
-      securityEvents24h,
-      recentSecurityEvents,
-      recentAudits,
+      ownersSuspended,
+      ownersMfaEnabled,
+      ownerActiveSessionsCount,
+      superAdminAudits,
     ] = await Promise.all([
       this.prisma.user.count({ where: { role: UserRole.OWNER } }),
       this.prisma.user.count({
         where: { role: UserRole.OWNER, status: AccountStatus.ACTIVE },
       }),
-      this.prisma.user.count({ where: { role: UserRole.OPERATOR } }),
       this.prisma.user.count({
-        where: { role: UserRole.OPERATOR, status: AccountStatus.ACTIVE },
+        where: { role: UserRole.OWNER, status: { not: AccountStatus.ACTIVE } },
       }),
-      this.prisma.country.count({ where: { isActive: true } }),
-      this.prisma.agency.count({ where: { isActive: true } }),
-      this.prisma.corridor.count({ where: { status: 'ACTIVE' } }),
-      this.prisma.transfer.count(),
-      this.prisma.transfer.count({ where: { status: TransferStatus.PAID } }),
-      this.prisma.transfer.count({ where: { createdAt: { gte: startOfToday } } }),
-      this.prisma.dispute.count({
-        where: {
-          status: { in: [DisputeStatus.OPEN, DisputeStatus.UNDER_INVESTIGATION] },
-        },
+      this.prisma.user.count({
+        where: { role: UserRole.OWNER, mfaEnabled: true },
       }),
       this.prisma.userSession.count({
-        where: { revokedAt: null, expiresAt: { gt: now } },
+        where: {
+          revokedAt: null,
+          expiresAt: { gt: now },
+          user: { role: { in: [UserRole.OWNER, UserRole.SUPER_ADMIN] } },
+        },
       }),
-      this.prisma.securityEvent.count({
-        where: { createdAt: { gte: last24h } },
-      }),
-      this.prisma.securityEvent.findMany({
-        orderBy: { createdAt: 'desc' },
-        take: 25,
-      }),
+      // Uniquement le journal des actions Super Admin (jamais les activites metier)
       this.prisma.auditLog.findMany({
+        where: { actorRole: UserRole.SUPER_ADMIN },
         include: {
           actor: {
             select: { firstName: true, lastName: true, email: true, role: true },
@@ -144,17 +119,9 @@ export class SuperAdminService {
       kpis: {
         ownersTotal,
         ownersActive,
-        operatorsTotal,
-        operatorsActive,
-        countriesTotal,
-        agenciesTotal,
-        corridorsActive,
-        transfersTotal,
-        transfersPaid,
-        transfersToday,
-        openDisputesCount,
-        activeSessionsCount,
-        securityEvents24h,
+        ownersSuspended,
+        ownersMfaEnabled,
+        ownerActiveSessionsCount,
       },
       system: {
         databaseStatus: 'connected',
@@ -169,26 +136,23 @@ export class SuperAdminService {
         ),
         whatsappConfigured: Boolean(waCfg?.configured),
         whatsappMode: waCfg?.useTemplates ? 'template' : 'text',
+        whatsappApiVersion: waCfg?.apiVersion ?? 'v21.0',
       },
-      recentSecurityEvents,
-      recentAudits,
+      recentSuperAdminAudits: superAdminAudits,
     };
   }
 
   /**
-   * Liste de tous les comptes de la plateforme avec filtres role / statut / recherche.
+   * Liste strictement limitee aux comptes Proprietaires (OWNER).
+   * Aucun operateur n'est jamais retourne.
    */
-  async listUsers(filters?: {
-    role?: UserRole;
-    status?: AccountStatus;
-    search?: string;
-  }) {
+  async listOwners(filters?: { status?: AccountStatus; search?: string }) {
     const now = new Date();
     const q = filters?.search?.trim();
 
-    const users = await this.prisma.user.findMany({
+    const owners = await this.prisma.user.findMany({
       where: {
-        ...(filters?.role ? { role: filters.role } : {}),
+        role: UserRole.OWNER,
         ...(filters?.status ? { status: filters.status } : {}),
         ...(q
           ? {
@@ -197,14 +161,12 @@ export class SuperAdminService {
                 { firstName: { contains: q, mode: 'insensitive' } },
                 { lastName: { contains: q, mode: 'insensitive' } },
                 { phone: { contains: q, mode: 'insensitive' } },
-                { operatorCode: { contains: q, mode: 'insensitive' } },
               ],
             }
           : {}),
       },
       select: {
         id: true,
-        operatorCode: true,
         email: true,
         firstName: true,
         lastName: true,
@@ -214,46 +176,20 @@ export class SuperAdminService {
         mfaEnabled: true,
         failedLoginAttempts: true,
         lockedUntil: true,
-        liquidityBlocked: true,
         lastLoginAt: true,
         createdAt: true,
-        countryId: true,
-        agencyId: true,
-        country: { select: { id: true, code: true, name: true } },
-        agency: { select: { id: true, code: true, name: true, city: true } },
         sessions: {
           where: { revokedAt: null, expiresAt: { gt: now } },
           select: { id: true, createdAt: true, ipAddress: true },
         },
-        _count: {
-          select: { originTransfers: true, payouts: true },
-        },
       },
-      orderBy: [{ role: 'asc' }, { createdAt: 'desc' }],
+      orderBy: { createdAt: 'desc' },
     });
 
-    return users.map((u) => ({
-      ...u,
-      activeSessionsCount: u.sessions.length,
+    return owners.map((o) => ({
+      ...o,
+      activeSessionsCount: o.sessions.length,
     }));
-  }
-
-  async listOwners() {
-    return this.listUsers({ role: UserRole.OWNER });
-  }
-
-  async listGeoOptions() {
-    const [countries, agencies] = await Promise.all([
-      this.prisma.country.findMany({
-        select: { id: true, code: true, name: true, isActive: true },
-        orderBy: { name: 'asc' },
-      }),
-      this.prisma.agency.findMany({
-        select: { id: true, code: true, name: true, city: true, countryId: true, isActive: true },
-        orderBy: { name: 'asc' },
-      }),
-    ]);
-    return { countries, agencies };
   }
 
   async createOwner(rawBody: unknown, actor: AuthenticatedUser) {
@@ -307,32 +243,13 @@ export class SuperAdminService {
   }
 
   /**
-   * Modification complete d'un compte (Proprietaire ou Operateur) par le Super Admin.
-   * Permet d'editer nom, prenom, email, telephone, statut, role, pays/agence et reset MFA.
+   * Modification d'un compte Proprietaire (OWNER uniquement).
    */
-  async updateUserAccount(
-    id: string,
-    rawBody: unknown,
-    actor: AuthenticatedUser,
-  ) {
-    const dto = validateWithZod(updateUserAccountSchema, rawBody);
+  async updateOwner(id: string, rawBody: unknown, actor: AuthenticatedUser) {
+    const dto = validateWithZod(updateOwnerSchema, rawBody);
     const target = await this.prisma.user.findUnique({ where: { id } });
-    if (!target) {
-      throw new NotFoundException('Compte utilisateur introuvable');
-    }
-
-    // Protection contre auto-verrouillage / auto-retrogradation du Super Admin courant
-    if (target.id === actor.id) {
-      if (dto.status && dto.status !== AccountStatus.ACTIVE) {
-        throw new BadRequestException(
-          'Vous ne pouvez pas suspendre votre propre compte Super Admin',
-        );
-      }
-      if (dto.role) {
-        throw new BadRequestException(
-          'Vous ne pouvez pas modifier votre propre rôle Super Admin',
-        );
-      }
+    if (!target || target.role !== UserRole.OWNER) {
+      throw new NotFoundException('Propriétaire introuvable');
     }
 
     const nextEmail = dto.email ? dto.email.trim().toLowerCase() : undefined;
@@ -341,35 +258,14 @@ export class SuperAdminService {
         where: { email: nextEmail },
       });
       if (collision) {
-        throw new ConflictException('Cette adresse e-mail est déjà attribuée à un autre compte');
-      }
-    }
-
-    const nextRole = target.role === UserRole.SUPER_ADMIN ? UserRole.SUPER_ADMIN : (dto.role ?? target.role);
-    let nextCountryId = dto.countryId !== undefined ? dto.countryId : target.countryId;
-    let nextAgencyId = dto.agencyId !== undefined ? dto.agencyId : target.agencyId;
-
-    if (nextRole === UserRole.OPERATOR && nextAgencyId) {
-      const agency = await this.prisma.agency.findUnique({
-        where: { id: nextAgencyId },
-      });
-      if (!agency) {
-        throw new BadRequestException('Agence sélectionnée introuvable');
-      }
-      if (nextCountryId && agency.countryId !== nextCountryId) {
-        throw new BadRequestException("L'agence ne correspond pas au pays sélectionné");
-      }
-      nextCountryId = agency.countryId;
-    } else if (nextRole === UserRole.OWNER) {
-      if (dto.role === UserRole.OWNER) {
-        nextCountryId = null;
-        nextAgencyId = null;
+        throw new ConflictException(
+          'Cette adresse e-mail est déjà attribuée à un autre compte',
+        );
       }
     }
 
     const shouldRevokeSessions =
       (dto.status && dto.status !== AccountStatus.ACTIVE) ||
-      (dto.role && dto.role !== target.role) ||
       Boolean(nextEmail && nextEmail !== target.email);
 
     const updated = await this.prisma.$transaction(async (tx) => {
@@ -381,19 +277,9 @@ export class SuperAdminService {
           ...(nextEmail !== undefined ? { email: nextEmail } : {}),
           ...(dto.phone !== undefined ? { phone: dto.phone } : {}),
           ...(dto.status !== undefined ? { status: dto.status } : {}),
-          ...(target.role !== UserRole.SUPER_ADMIN && dto.role !== undefined
-            ? { role: dto.role }
-            : {}),
-          ...(target.role !== UserRole.SUPER_ADMIN
-            ? { countryId: nextCountryId, agencyId: nextAgencyId }
-            : {}),
           ...(dto.resetMfa
             ? { mfaEnabled: false, mfaSecretEncrypted: null }
             : {}),
-        },
-        include: {
-          country: { select: { id: true, code: true, name: true } },
-          agency: { select: { id: true, code: true, name: true, city: true } },
         },
       });
 
@@ -408,7 +294,7 @@ export class SuperAdminService {
         {
           actorId: actor.id,
           actorRole: actor.role,
-          action: 'USER_ACCOUNT_UPDATED_BY_SUPERADMIN',
+          action: 'OWNER_UPDATED_BY_SUPERADMIN',
           entityType: 'User',
           entityId: id,
           beforeJson: {
@@ -416,10 +302,7 @@ export class SuperAdminService {
             lastName: target.lastName,
             email: target.email,
             phone: target.phone,
-            role: target.role,
             status: target.status,
-            countryId: target.countryId,
-            agencyId: target.agencyId,
             mfaEnabled: target.mfaEnabled,
           },
           afterJson: {
@@ -427,14 +310,11 @@ export class SuperAdminService {
             lastName: u.lastName,
             email: u.email,
             phone: u.phone,
-            role: u.role,
             status: u.status,
-            countryId: u.countryId,
-            agencyId: u.agencyId,
             mfaEnabled: u.mfaEnabled,
             sessionsRevoked: shouldRevokeSessions,
           },
-          reason: dto.reason ?? 'Modification du compte par le Super Admin',
+          reason: dto.reason ?? 'Modification du compte Propriétaire par Super Admin',
         },
         tx,
       );
@@ -450,17 +330,11 @@ export class SuperAdminService {
     id: string,
     rawBody: unknown,
     actor: AuthenticatedUser,
-    requireOwnerOnly = true,
   ) {
     const { status, reason } = validateWithZod(updateOwnerStatusSchema, rawBody);
     const target = await this.prisma.user.findUnique({ where: { id } });
-    if (!target || (requireOwnerOnly && target.role !== UserRole.OWNER)) {
+    if (!target || target.role !== UserRole.OWNER) {
       throw new NotFoundException('Propriétaire introuvable');
-    }
-    if (target.id === actor.id && status !== AccountStatus.ACTIVE) {
-      throw new BadRequestException(
-        'Vous ne pouvez pas suspendre votre propre compte',
-      );
     }
 
     const updated = await this.prisma.$transaction(async (tx) => {
@@ -492,16 +366,11 @@ export class SuperAdminService {
     return safe;
   }
 
-  async unlockAccount(
-    id: string,
-    rawBody: unknown,
-    actor: AuthenticatedUser,
-    requireOwnerOnly = false,
-  ) {
+  async unlockOwner(id: string, rawBody: unknown, actor: AuthenticatedUser) {
     const { reason } = validateWithZod(unlockSchema, rawBody ?? {});
     const target = await this.prisma.user.findUnique({ where: { id } });
-    if (!target || (requireOwnerOnly && target.role !== UserRole.OWNER)) {
-      throw new NotFoundException('Compte introuvable');
+    if (!target || target.role !== UserRole.OWNER) {
+      throw new NotFoundException('Propriétaire introuvable');
     }
 
     const updated = await this.prisma.$transaction(async (tx) => {
@@ -517,7 +386,7 @@ export class SuperAdminService {
         {
           actorId: actor.id,
           actorRole: actor.role,
-          action: 'USER_UNLOCKED_BY_SUPERADMIN',
+          action: 'OWNER_UNLOCKED_BY_SUPERADMIN',
           entityType: 'User',
           entityId: id,
           beforeJson: {
@@ -541,16 +410,15 @@ export class SuperAdminService {
     return safe;
   }
 
-  async resetAccountPassword(
+  async resetOwnerPassword(
     id: string,
     rawBody: unknown,
     actor: AuthenticatedUser,
-    requireOwnerOnly = false,
   ) {
     const dto = validateWithZod(resetPasswordSchema, rawBody);
     const target = await this.prisma.user.findUnique({ where: { id } });
-    if (!target || (requireOwnerOnly && target.role !== UserRole.OWNER)) {
-      throw new NotFoundException('Compte introuvable');
+    if (!target || target.role !== UserRole.OWNER) {
+      throw new NotFoundException('Propriétaire introuvable');
     }
 
     const passwordHash = await argon2.hash(dto.newPassword, {
@@ -574,7 +442,7 @@ export class SuperAdminService {
         {
           actorId: actor.id,
           actorRole: actor.role,
-          action: 'USER_PASSWORD_RESET_BY_SUPERADMIN',
+          action: 'OWNER_PASSWORD_RESET_BY_SUPERADMIN',
           entityType: 'User',
           entityId: id,
           afterJson: { sessionsRevoked: true, unlocked: true },
@@ -589,14 +457,10 @@ export class SuperAdminService {
     return safe;
   }
 
-  async revokeAccountSessions(
-    id: string,
-    actor: AuthenticatedUser,
-    requireOwnerOnly = false,
-  ) {
+  async revokeOwnerSessions(id: string, actor: AuthenticatedUser) {
     const target = await this.prisma.user.findUnique({ where: { id } });
-    if (!target || (requireOwnerOnly && target.role !== UserRole.OWNER)) {
-      throw new NotFoundException('Compte introuvable');
+    if (!target || target.role !== UserRole.OWNER) {
+      throw new NotFoundException('Propriétaire introuvable');
     }
 
     const res = await this.prisma.userSession.updateMany({
@@ -607,7 +471,7 @@ export class SuperAdminService {
     await this.audit.log({
       actorId: actor.id,
       actorRole: actor.role,
-      action: 'USER_SESSIONS_REVOKED_BY_SUPERADMIN',
+      action: 'OWNER_SESSIONS_REVOKED_BY_SUPERADMIN',
       entityType: 'User',
       entityId: id,
       afterJson: { revokedCount: res.count },
@@ -616,11 +480,18 @@ export class SuperAdminService {
     return { revokedCount: res.count };
   }
 
-  async listActiveSessions(limit?: number) {
-    const take = parseLimit(limit, 60, 200);
+  /**
+   * Sessions actives uniquement pour les comptes OWNER et SUPER_ADMIN (jamais les operateurs).
+   */
+  async listAdminSessions(limit?: number) {
+    const take = parseLimit(limit, 50, 150);
     const now = new Date();
     return this.prisma.userSession.findMany({
-      where: { revokedAt: null, expiresAt: { gt: now } },
+      where: {
+        revokedAt: null,
+        expiresAt: { gt: now },
+        user: { role: { in: [UserRole.OWNER, UserRole.SUPER_ADMIN] } },
+      },
       select: {
         id: true,
         userId: true,
@@ -646,8 +517,13 @@ export class SuperAdminService {
   async revokeSingleSession(sessionId: string, actor: AuthenticatedUser) {
     const session = await this.prisma.userSession.findUnique({
       where: { id: sessionId },
+      include: { user: { select: { role: true } } },
     });
-    if (!session) {
+    if (
+      !session ||
+      (session.user.role !== UserRole.OWNER &&
+        session.user.role !== UserRole.SUPER_ADMIN)
+    ) {
       throw new NotFoundException('Session introuvable');
     }
     if (session.id === actor.sessionId) {
@@ -673,27 +549,24 @@ export class SuperAdminService {
     return { revoked: true };
   }
 
-  async listSecurityEvents(limit?: number) {
-    const take = parseLimit(limit, 50, 200);
-    return this.prisma.securityEvent.findMany({
-      orderBy: { createdAt: 'desc' },
-      take,
-    });
-  }
-
-  async listAuditLogs(filters?: { search?: string; limit?: number }) {
-    const take = parseLimit(filters?.limit, 60, 200);
+  /**
+   * Journal strictement limite aux actions du Super Admin (jamais l'activite des proprietaires/operateurs).
+   */
+  async listSuperAdminAuditLogs(filters?: { search?: string; limit?: number }) {
+    const take = parseLimit(filters?.limit, 50, 150);
     const q = filters?.search?.trim();
     return this.prisma.auditLog.findMany({
-      where: q
-        ? {
-            OR: [
-              { action: { contains: q, mode: 'insensitive' } },
-              { entityType: { contains: q, mode: 'insensitive' } },
-              { reason: { contains: q, mode: 'insensitive' } },
-            ],
-          }
-        : undefined,
+      where: {
+        actorRole: UserRole.SUPER_ADMIN,
+        ...(q
+          ? {
+              OR: [
+                { action: { contains: q, mode: 'insensitive' } },
+                { reason: { contains: q, mode: 'insensitive' } },
+              ],
+            }
+          : {}),
+      },
       include: {
         actor: {
           select: { firstName: true, lastName: true, email: true, role: true },

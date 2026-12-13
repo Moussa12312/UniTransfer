@@ -3,7 +3,7 @@ import { AccountStatus, UserRole } from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
 import { SuperAdminService } from './superadmin.service';
 
-describe('SuperAdminService — Espace Développeur & Gestion des Propriétaires', () => {
+describe('SuperAdminService — Cloisonnement strict & Gestion des Propriétaires', () => {
   const superAdmin = {
     id: 'sa-1',
     email: 'chakirunisphereai@gmail.com',
@@ -120,7 +120,7 @@ describe('SuperAdminService — Espace Développeur & Gestion des Propriétaires
     expect(revokeSessions).toHaveBeenCalled();
   });
 
-  it('interdit de modifier un utilisateur qui n’est pas OWNER via les routes owners', async () => {
+  it('refuse strictement de modifier un compte OPERATOR (cloisonnement confidentialité)', async () => {
     const service = new SuperAdminService(
       {
         user: {
@@ -135,11 +135,14 @@ describe('SuperAdminService — Espace Développeur & Gestion des Propriétaires
     );
 
     await expect(
+      service.updateOwner('op-1', { firstName: 'Test' }, superAdmin),
+    ).rejects.toThrow(NotFoundException);
+    await expect(
       service.updateOwnerStatus('op-1', { status: AccountStatus.SUSPENDED }, superAdmin),
     ).rejects.toThrow(NotFoundException);
   });
 
-  it('modifie un compte (nom, e-mail, téléphone, statut, resetMfa) et révoque les sessions si e-mail changé', async () => {
+  it('modifie un compte Propriétaire (nom, e-mail, téléphone, statut, resetMfa) et révoque ses sessions si e-mail changé', async () => {
     const revokeSessions = vi.fn().mockResolvedValue({ count: 1 });
     const updateUser = vi.fn().mockResolvedValue({
       id: 'owner-1',
@@ -149,8 +152,6 @@ describe('SuperAdminService — Espace Développeur & Gestion des Propriétaires
       phone: '+22370009999',
       role: UserRole.OWNER,
       status: AccountStatus.ACTIVE,
-      countryId: null,
-      agencyId: null,
       mfaEnabled: false,
       passwordHash: 'hidden',
       mfaSecretEncrypted: null,
@@ -173,11 +174,9 @@ describe('SuperAdminService — Espace Développeur & Gestion des Propriétaires
               phone: '+22370000001',
               role: UserRole.OWNER,
               status: AccountStatus.ACTIVE,
-              countryId: null,
-              agencyId: null,
               mfaEnabled: true,
             })
-            .mockResolvedValueOnce(null), // email collision check
+            .mockResolvedValueOnce(null),
         },
         $transaction: vi.fn((cb: (tx: unknown) => Promise<unknown>) => cb(txMock)),
       } as never,
@@ -185,7 +184,7 @@ describe('SuperAdminService — Espace Développeur & Gestion des Propriétaires
       {} as never,
     );
 
-    const res = await service.updateUserAccount(
+    const res = await service.updateOwner(
       'owner-1',
       {
         firstName: 'Modibo',
