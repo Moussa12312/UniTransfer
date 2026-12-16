@@ -3,8 +3,14 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
-import { AccountStatus, UserRole } from '@prisma/client';
+import {
+  AccountStatus,
+  NotificationCategory,
+  NotificationSeverity,
+  UserRole,
+} from '@prisma/client';
 import * as argon2 from 'argon2';
 import { z } from 'zod';
 import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
@@ -12,6 +18,7 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { parseLimit } from '../../common/utils/pagination.util';
 import { validateWithZod } from '../../common/utils/zod.util';
 import { AuditService } from '../audit/audit.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { WhatsAppCloudService } from '../notifications/whatsapp-cloud.service';
 import { ExpiryService } from '../scheduler/expiry.service';
 
@@ -65,8 +72,31 @@ export class SuperAdminService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly expiry: ExpiryService,
-    private readonly whatsapp?: WhatsAppCloudService,
+    @Optional() private readonly whatsapp?: WhatsAppCloudService,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
+
+  private async notifyOwnerSecurityAction(
+    ownerId: string,
+    title: string,
+    message: string,
+    action: string,
+  ) {
+    if (!this.notifications) return;
+    try {
+      await this.notifications.notifyUser({
+        userId: ownerId,
+        category: NotificationCategory.SECURITY,
+        severity: NotificationSeverity.CRITICAL,
+        title,
+        message,
+        targetUrl: '/owner/settings',
+        metadata: { action, source: 'SUPER_ADMIN' },
+      });
+    } catch {
+      // Ne jamais faire echouer la transaction deja commitee sur une erreur de notification
+    }
+  }
 
   async getPlatformOverview() {
     const now = new Date();
@@ -215,6 +245,7 @@ export class SuperAdminService {
           phone: dto.phone,
           role: UserRole.OWNER,
           status: AccountStatus.ACTIVE,
+          mustChangePassword: true,
         },
       });
 
@@ -322,6 +353,13 @@ export class SuperAdminService {
       return u;
     });
 
+    await this.notifyOwnerSecurityAction(
+      id,
+      'Modification de votre compte Propriétaire',
+      `Un administrateur plateforme (${actor.email}) a modifié les informations de votre compte${dto.resetMfa ? ' (MFA réinitialisée)' : ''}${nextEmail && nextEmail !== target.email ? ' (e-mail modifié)' : ''}.`,
+      'OWNER_UPDATED_BY_SUPERADMIN',
+    );
+
     const { passwordHash: _p, mfaSecretEncrypted: _m, ...safe } = updated;
     return safe;
   }
@@ -362,6 +400,13 @@ export class SuperAdminService {
       return u;
     });
 
+    await this.notifyOwnerSecurityAction(
+      id,
+      'Statut de votre compte modifié',
+      `Un administrateur plateforme (${actor.email}) a défini le statut de votre compte sur ${updated.status}.`,
+      'OWNER_STATUS_UPDATED_BY_SUPERADMIN',
+    );
+
     const { passwordHash: _p, mfaSecretEncrypted: _m, ...safe } = updated;
     return safe;
   }
@@ -373,11 +418,11 @@ export class SuperAdminService {
       throw new NotFoundException('Propriétaire introuvable');
     }
 
+    // Re-Audit N12 : unlock ne reinitialise que le verrou de tentatives, jamais un statut SUSPENDED/BLOCKED
     const updated = await this.prisma.$transaction(async (tx) => {
       const u = await tx.user.update({
         where: { id },
         data: {
-          status: AccountStatus.ACTIVE,
           failedLoginAttempts: 0,
           lockedUntil: null,
         },
@@ -406,6 +451,13 @@ export class SuperAdminService {
       return u;
     });
 
+    await this.notifyOwnerSecurityAction(
+      id,
+      'Déverrouillage de votre compte',
+      `Un administrateur plateforme (${actor.email}) a levé le verrouillage de connexion de votre compte.`,
+      'OWNER_UNLOCKED_BY_SUPERADMIN',
+    );
+
     const { passwordHash: _p, mfaSecretEncrypted: _m, ...safe } = updated;
     return safe;
   }
@@ -430,6 +482,7 @@ export class SuperAdminService {
         where: { id },
         data: {
           passwordHash,
+          mustChangePassword: true,
           failedLoginAttempts: 0,
           lockedUntil: null,
         },
@@ -445,13 +498,24 @@ export class SuperAdminService {
           action: 'OWNER_PASSWORD_RESET_BY_SUPERADMIN',
           entityType: 'User',
           entityId: id,
-          afterJson: { sessionsRevoked: true, unlocked: true },
+          afterJson: {
+            sessionsRevoked: true,
+            unlocked: true,
+            mustChangePassword: true,
+          },
           reason: dto.reason ?? 'Réinitialisation mot de passe par Super Admin',
         },
         tx,
       );
       return u;
     });
+
+    await this.notifyOwnerSecurityAction(
+      id,
+      'Mot de passe réinitialisé par un administrateur',
+      `Un administrateur plateforme (${actor.email}) a réinitialisé votre mot de passe. Un changement obligatoire vous sera demandé à la prochaine connexion.`,
+      'OWNER_PASSWORD_RESET_BY_SUPERADMIN',
+    );
 
     const { passwordHash: _p, mfaSecretEncrypted: _m, ...safe } = updated;
     return safe;
@@ -476,6 +540,13 @@ export class SuperAdminService {
       entityId: id,
       afterJson: { revokedCount: res.count },
     });
+
+    await this.notifyOwnerSecurityAction(
+      id,
+      'Sessions révoquées par un administrateur',
+      `Un administrateur plateforme (${actor.email}) a révoqué ${res.count} session(s) active(s) de votre compte.`,
+      'OWNER_SESSIONS_REVOKED_BY_SUPERADMIN',
+    );
 
     return { revokedCount: res.count };
   }

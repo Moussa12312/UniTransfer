@@ -179,7 +179,7 @@ export default function NewTransferPage() {
           <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center justify-center gap-2">
             <MessageCircle className="h-4 w-4 text-emerald-600 shrink-0" />
             <span>
-              Messages WhatsApp automatiques déclenchés pour l&apos;expéditeur et le bénéficiaire.
+              Notifications enregistrées (envoi WhatsApp automatique si la passerelle WhatsApp est configurée).
             </span>
           </div>
           <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-xl p-3">

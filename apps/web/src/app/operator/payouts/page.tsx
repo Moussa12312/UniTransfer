@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import Link from 'next/link';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Banknote, CheckCircle2, ClipboardCheck, FileText, QrCode, Search } from 'lucide-react';
 import { formatMoneyDisplay } from '@unitransfer/shared';
@@ -91,19 +92,6 @@ export default function OperatorPayoutsPage() {
     onSuccess: (res) => {
       setIssuedQr(res);
       setSelected((prev) => (prev ? { ...prev, status: 'TICKET_ISSUED' } : prev));
-      payoutMutation.reset();
-      void qc.invalidateQueries({ queryKey: ['operator-payout-search'] });
-    },
-  });
-
-  const validateIssuedTicketMutation = useMutation({
-    mutationFn: (code: string) =>
-      apiFetch('/transfers/tickets/validate', {
-        method: 'POST',
-        body: JSON.stringify({ code }),
-      }),
-    onSuccess: () => {
-      setSelected((prev) => (prev ? { ...prev, status: 'TICKET_VALIDATED' } : prev));
       payoutMutation.reset();
       void qc.invalidateQueries({ queryKey: ['operator-payout-search'] });
     },
@@ -319,17 +307,19 @@ export default function OperatorPayoutsPage() {
                       Télécharger / Imprimer le Ticket PDF
                     </a>
                     {issuedQr && selected.status === 'TICKET_ISSUED' && (
-                      <button
-                        type="button"
-                        disabled={validateIssuedTicketMutation.isPending}
-                        onClick={() => validateIssuedTicketMutation.mutate(issuedQr.code)}
-                        className="w-full py-2 rounded-xl bg-gradient-to-r from-[#ff9f1a] to-[#eb6f05] text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                      >
-                        <ClipboardCheck className="h-4 w-4" />
-                        {validateIssuedTicketMutation.isPending
-                          ? 'Validation...'
-                          : 'Valider la présentation de ce ticket'}
-                      </button>
+                      <div className="p-2.5 rounded-xl bg-blue-50 border border-blue-200 text-[11px] text-blue-900 space-y-1.5">
+                        <p>
+                          Remettez ce ticket (ou son PDF) au bénéficiaire. Un autre opérateur devra scanner ou saisir le code dans{' '}
+                          <strong>Valider un ticket</strong> avant le paiement (séparation des rôles).
+                        </p>
+                        <Link
+                          href="/operator/tickets"
+                          className="inline-flex items-center gap-1 font-bold text-[#1d64f2] hover:underline"
+                        >
+                          <ClipboardCheck className="h-3.5 w-3.5" />
+                          Ouvrir l&apos;écran de validation des tickets
+                        </Link>
+                      </div>
                     )}
                   </div>
                 </div>
@@ -342,9 +332,9 @@ export default function OperatorPayoutsPage() {
                 </div>
               )}
 
-              {(payoutMutation.error || validateIssuedTicketMutation.error) && (
+              {payoutMutation.error && (
                 <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
-                  {((payoutMutation.error || validateIssuedTicketMutation.error) as ApiError).message}
+                  {(payoutMutation.error as ApiError).message}
                 </div>
               )}
 

@@ -107,6 +107,7 @@ export class AuthController {
 
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @Post('mfa/setup')
   setupMfa(@CurrentUser() user: AuthenticatedUser) {
     return this.authService.setupMfa(user.id);
@@ -114,6 +115,7 @@ export class AuthController {
 
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @Post('mfa/enable')
   enableMfa(
     @CurrentUser() user: AuthenticatedUser,
@@ -124,12 +126,13 @@ export class AuthController {
 
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @Post('mfa/disable')
   disableMfa(
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: { password: string; code: string },
   ) {
-    return this.authService.disableMfa(user.id, body.password, body.code);
+    return this.authService.disableMfa(user.id, body?.password, body?.code);
   }
 
   @ApiBearerAuth()
@@ -167,17 +170,32 @@ export class AuthController {
     };
   }
 
+  private parseTtlToMs(raw: string | undefined, fallbackMs: number): number {
+    const val = (raw || '').trim();
+    const match = val.match(/^(\d+)(s|m|h|d)$/i);
+    if (!match) return fallbackMs;
+    const num = Number(match[1]);
+    const unit = match[2].toLowerCase();
+    const mult =
+      unit === 's' ? 1000 : unit === 'm' ? 60_000 : unit === 'h' ? 3_600_000 : 86_400_000;
+    return Math.max(60_000, num * mult);
+  }
+
   private setAuthCookies(
     res: Response,
     accessToken: string,
     refreshToken: string,
   ) {
     const base = this.getCookieBaseOptions();
+    const accessMaxAge = this.parseTtlToMs(
+      process.env.JWT_ACCESS_TTL,
+      15 * 60 * 1000,
+    );
     const refreshDays = Number(process.env.JWT_REFRESH_TTL_DAYS || 7);
     res.cookie('ut_access_token', accessToken, {
       ...base,
       sameSite: 'lax',
-      maxAge: 15 * 60 * 1000,
+      maxAge: accessMaxAge,
     });
     res.cookie('ut_refresh_token', refreshToken, {
       ...base,

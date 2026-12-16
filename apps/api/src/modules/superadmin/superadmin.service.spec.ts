@@ -200,4 +200,95 @@ describe('SuperAdminService — Cloisonnement strict & Gestion des Propriétaire
     expect(res.mfaEnabled).toBe(false);
     expect(revokeSessions).toHaveBeenCalled();
   });
+
+  it('N2 + N12: resetOwnerPassword force mustChangePassword et notifie le propriétaire ; unlockOwner ne réactive pas un compte suspendu', async () => {
+    const notifyUser = vi.fn().mockResolvedValue({});
+    const updateUserReset = vi.fn().mockResolvedValue({
+      id: 'owner-1',
+      email: 'owner@unitransfer.local',
+      role: UserRole.OWNER,
+      status: AccountStatus.ACTIVE,
+      mustChangePassword: true,
+      passwordHash: 'h',
+      mfaSecretEncrypted: null,
+    });
+    const txReset = {
+      user: { update: updateUserReset },
+      userSession: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
+    };
+
+    const serviceReset = new SuperAdminService(
+      {
+        user: {
+          findUnique: vi.fn().mockResolvedValue({
+            id: 'owner-1',
+            role: UserRole.OWNER,
+            status: AccountStatus.ACTIVE,
+          }),
+        },
+        $transaction: vi.fn((cb: (tx: unknown) => Promise<unknown>) => cb(txReset)),
+      } as never,
+      { log: vi.fn() } as never,
+      {} as never,
+      undefined,
+      { notifyUser } as never,
+    );
+
+    const resetRes = await serviceReset.resetOwnerPassword(
+      'owner-1',
+      { newPassword: 'TempPassword2026!' },
+      superAdmin,
+    );
+    expect(resetRes.mustChangePassword).toBe(true);
+    expect(updateUserReset).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ mustChangePassword: true }),
+      }),
+    );
+    expect(notifyUser).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: 'owner-1' }),
+    );
+
+    // N12 : unlockOwner ne doit PAS modifier status sur un compte SUSPENDED
+    const updateUserUnlock = vi.fn().mockResolvedValue({
+      id: 'owner-2',
+      role: UserRole.OWNER,
+      status: AccountStatus.SUSPENDED,
+      failedLoginAttempts: 0,
+      lockedUntil: null,
+      passwordHash: 'h',
+      mfaSecretEncrypted: null,
+    });
+    const serviceUnlock = new SuperAdminService(
+      {
+        user: {
+          findUnique: vi.fn().mockResolvedValue({
+            id: 'owner-2',
+            role: UserRole.OWNER,
+            status: AccountStatus.SUSPENDED,
+            failedLoginAttempts: 5,
+            lockedUntil: new Date(Date.now() + 60_000),
+          }),
+        },
+        $transaction: vi.fn((cb: (tx: unknown) => Promise<unknown>) =>
+          cb({ user: { update: updateUserUnlock } }),
+        ),
+      } as never,
+      { log: vi.fn() } as never,
+      {} as never,
+      undefined,
+      { notifyUser } as never,
+    );
+
+    const unlocked = await serviceUnlock.unlockOwner(
+      'owner-2',
+      { reason: 'Levée verrouillage tentatives' },
+      superAdmin,
+    );
+    expect(unlocked.status).toBe(AccountStatus.SUSPENDED);
+    expect(updateUserUnlock).toHaveBeenCalledWith({
+      where: { id: 'owner-2' },
+      data: { failedLoginAttempts: 0, lockedUntil: null },
+    });
+  });
 });

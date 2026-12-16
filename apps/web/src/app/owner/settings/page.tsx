@@ -18,6 +18,7 @@ export default function OwnerSettingsPage() {
   } | null>(null);
   const [mfaVerifyCode, setMfaVerifyCode] = useState('');
   const [mfaDisablePwd, setMfaDisablePwd] = useState('');
+  const [mfaDisableCode, setMfaDisableCode] = useState('');
   const [mfaMessage, setMfaMessage] = useState<string | null>(null);
 
   // Formulaire nouveau moyen de paiement dynamique (Section 5.4)
@@ -144,6 +145,20 @@ export default function OwnerSettingsPage() {
           isActive: boolean;
         }>
       >('/config/limits'),
+  });
+
+  const { data: superAdminActions = [] } = useQuery({
+    queryKey: ['owner-superadmin-actions'],
+    queryFn: () =>
+      apiFetch<
+        Array<{
+          id: string;
+          action: string;
+          reason?: string | null;
+          createdAt: string;
+          actor?: { firstName: string; lastName: string; email: string } | null;
+        }>
+      >('/audit-logs/superadmin-actions?limit=20'),
   });
 
   const createLimit = useMutation({
@@ -311,10 +326,14 @@ export default function OwnerSettingsPage() {
     mutationFn: () =>
       apiFetch<{ mfaEnabled: boolean }>('/auth/mfa/disable', {
         method: 'POST',
-        body: JSON.stringify({ password: mfaDisablePwd }),
+        body: JSON.stringify({
+          password: mfaDisablePwd,
+          code: mfaDisableCode.trim(),
+        }),
       }),
     onSuccess: async () => {
       setMfaDisablePwd('');
+      setMfaDisableCode('');
       setMfaMessage('Double authentification désactivée.');
       await refreshUser();
     },
@@ -421,14 +440,27 @@ export default function OwnerSettingsPage() {
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 bg-slate-50 p-4 rounded-xl">
               <input
                 type="password"
-                placeholder="Mot de passe actuel pour désactiver la MFA"
+                placeholder="Mot de passe actuel *"
                 value={mfaDisablePwd}
                 onChange={(e) => setMfaDisablePwd(e.target.value)}
                 className="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
               />
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                placeholder="Code MFA (6 chiffres) *"
+                value={mfaDisableCode}
+                onChange={(e) =>
+                  setMfaDisableCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                }
+                className="w-full sm:w-44 rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs tracking-widest"
+              />
               <button
                 type="button"
-                disabled={!mfaDisablePwd || disableMfa.isPending}
+                disabled={
+                  !mfaDisablePwd || mfaDisableCode.length !== 6 || disableMfa.isPending
+                }
                 onClick={() => disableMfa.mutate()}
                 className="px-4 py-2 rounded-xl bg-red-600 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
               >
@@ -957,6 +989,50 @@ export default function OwnerSettingsPage() {
                   >
                     {l.isActive ? 'Active' : 'Désactivée'}
                   </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Transparence & Audit des interventions Super Admin sur ce compte (Re-Audit N2) */}
+        <section className="lg:col-span-2 bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 font-bold text-[#0a2558]">
+              <ShieldCheck className="h-5 w-5 text-violet-600" />
+              Journal des actions Super Admin sur mon compte
+            </div>
+            <span className="text-[11px] font-semibold text-slate-500">
+              {superAdminActions.length} entrée(s)
+            </span>
+          </div>
+          {superAdminActions.length === 0 ? (
+            <p className="text-xs text-slate-500">
+              Aucune action administrative Super Admin enregistrée sur votre compte.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {superAdminActions.map((entry) => (
+                <div
+                  key={entry.id}
+                  className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs"
+                >
+                  <div>
+                    <span className="font-mono font-bold text-[#0a2558]">
+                      {entry.action}
+                    </span>
+                    {entry.reason && (
+                      <span className="text-slate-600"> — {entry.reason}</span>
+                    )}
+                    {entry.actor && (
+                      <div className="text-[11px] text-slate-500">
+                        Par {entry.actor.firstName} {entry.actor.lastName} ({entry.actor.email})
+                      </div>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-slate-400 shrink-0">
+                    {new Date(entry.createdAt).toLocaleString('fr-FR')}
+                  </div>
                 </div>
               ))}
             </div>

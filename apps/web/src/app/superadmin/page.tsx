@@ -187,6 +187,7 @@ export default function SuperAdminPage() {
   const [mfaSetup, setMfaSetup] = useState<{ secret: string; qrDataUrl: string } | null>(null);
   const [mfaCode, setMfaCode] = useState('');
   const [mfaDisablePwd, setMfaDisablePwd] = useState('');
+  const [mfaDisableCode, setMfaDisableCode] = useState('');
 
   // WhatsApp test
   const [waTestPhone, setWaTestPhone] = useState('');
@@ -432,10 +433,14 @@ export default function SuperAdminPage() {
     mutationFn: () =>
       apiFetch('/auth/mfa/disable', {
         method: 'POST',
-        body: JSON.stringify({ password: mfaDisablePwd }),
+        body: JSON.stringify({
+          password: mfaDisablePwd,
+          code: mfaDisableCode.trim(),
+        }),
       }),
     onSuccess: async () => {
       setMfaDisablePwd('');
+      setMfaDisableCode('');
       setBanner('MFA TOTP désactivée.');
       await refreshUser();
     },
@@ -1065,14 +1070,27 @@ export default function SuperAdminPage() {
                 <div className="flex flex-col sm:flex-row gap-2.5 bg-slate-50 p-4 rounded-xl">
                   <input
                     type="password"
-                    placeholder="Mot de passe actuel pour désactiver la MFA"
+                    placeholder="Mot de passe actuel *"
                     value={mfaDisablePwd}
                     onChange={(e) => setMfaDisablePwd(e.target.value)}
                     className="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
                   />
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    placeholder="Code MFA (6 chiffres) *"
+                    value={mfaDisableCode}
+                    onChange={(e) =>
+                      setMfaDisableCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                    }
+                    className="w-full sm:w-44 rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs tracking-widest"
+                  />
                   <button
                     type="button"
-                    disabled={!mfaDisablePwd || disableMfa.isPending}
+                    disabled={
+                      !mfaDisablePwd || mfaDisableCode.length !== 6 || disableMfa.isPending
+                    }
                     onClick={() => disableMfa.mutate()}
                     className="px-4 py-2 rounded-xl bg-red-600 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
                   >

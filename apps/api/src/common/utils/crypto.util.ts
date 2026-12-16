@@ -132,7 +132,19 @@ export function buildOtpAuthUri(email: string, secretBase32: string): string {
   return `otpauth://totp/${label}?secret=${secretBase32}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`;
 }
 
-// ---------------- HMAC Quote Token (H2) ----------------
+// ---------------- HMAC Quote Token (H2 + Re-Audit N20 : cle HMAC dediee/derivee) ----------------
+
+function getQuoteHmacKeyBuffer(): Buffer {
+  const dedicated = process.env.QUOTE_SIGNING_SECRET?.trim();
+  if (dedicated && dedicated.length >= 16) {
+    return createHash('sha256').update(dedicated).digest();
+  }
+  // Separation de domaine cryptographique pour ne jamais reutiliser la cle AES brute en HMAC
+  return createHash('sha256')
+    .update('unitransfer-quote-hmac-v1:')
+    .update(getKeyBuffer())
+    .digest();
+}
 
 export interface SignedQuotePayload {
   corridorId: string;
@@ -145,7 +157,9 @@ export interface SignedQuotePayload {
 
 export function signQuoteToken(payload: SignedQuotePayload): string {
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = createHmac('sha256', getKeyBuffer()).update(encoded).digest('base64url');
+  const sig = createHmac('sha256', getQuoteHmacKeyBuffer())
+    .update(encoded)
+    .digest('base64url');
   return `${encoded}.${sig}`;
 }
 
@@ -153,7 +167,9 @@ export function verifyQuoteToken(token: string): SignedQuotePayload | null {
   const parts = String(token ?? '').split('.');
   if (parts.length !== 2) return null;
   const [encoded, sig] = parts;
-  const expected = createHmac('sha256', getKeyBuffer()).update(encoded).digest('base64url');
+  const expected = createHmac('sha256', getQuoteHmacKeyBuffer())
+    .update(encoded)
+    .digest('base64url');
   const a = Buffer.from(sig);
   const b = Buffer.from(expected);
   if (a.length !== b.length || !timingSafeEqual(a, b)) return null;

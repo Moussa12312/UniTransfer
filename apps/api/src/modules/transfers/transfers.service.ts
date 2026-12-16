@@ -74,7 +74,8 @@ const createTransferSchema = z.object({
   beneficiary: partySchema,
   confirmFundsReceived: z.boolean(),
   notes: z.string().trim().max(500).optional(),
-  quoteToken: z.string().min(10).max(2048).optional(),
+  // Re-Audit N7 : le jeton de devis signe est desormais strictement obligatoire
+  quoteToken: z.string().min(10, 'Jeton de devis signé obligatoire').max(2048),
 });
 
 const executePayoutSchema = z.object({
@@ -118,6 +119,15 @@ function maskIdNumber(value: string | null | undefined): string | null {
   return `${'*'.repeat(Math.min(trimmed.length - 4, 8))}${trimmed.slice(-4)}`;
 }
 
+function formatIdNumberForRole(
+  value: string | null | undefined,
+  role: UserRole,
+): string | null {
+  if (role === UserRole.OWNER) return decryptIdNumberSafe(value);
+  if (role === UserRole.OPERATOR) return maskIdNumber(value);
+  throw new ForbiddenException('Accès refusé à cette donnée');
+}
+
 @Injectable()
 export class TransfersService {
   constructor(
@@ -126,6 +136,14 @@ export class TransfersService {
     private readonly notifications: NotificationsService,
     private readonly whatsapp?: WhatsAppCloudService,
   ) {}
+
+  private assertBusinessRole(user?: AuthenticatedUser) {
+    if (user && user.role !== UserRole.OWNER && user.role !== UserRole.OPERATOR) {
+      throw new ForbiddenException(
+        'Accès réservé aux rôles métier (Propriétaire / Opérateur)',
+      );
+    }
+  }
 
   private async computeQuote(
     corridorIdInput: string,
@@ -225,6 +243,7 @@ export class TransfersService {
     principalOriginMinorInput: string,
     actor?: AuthenticatedUser,
   ) {
+    this.assertBusinessRole(actor);
     const full = await this.computeQuote(
       corridorIdInput,
       principalOriginMinorInput,
@@ -242,6 +261,7 @@ export class TransfersService {
     actor: AuthenticatedUser,
     idempotencyKey?: string,
   ) {
+    this.assertBusinessRole(actor);
     const dto = validateWithZod(createTransferSchema, rawDto);
 
     if (!dto.confirmFundsReceived) {
@@ -258,51 +278,25 @@ export class TransfersService {
     const endpoint = 'POST /transfers';
     const requestHash = sha256Hex(JSON.stringify(dto));
 
-    if (idempotencyKey) {
-      const existingKey = await this.prisma.idempotencyKey.findUnique({
-        where: {
-          actorId_endpoint_key: {
-            actorId: actor.id,
-            endpoint,
-            key: idempotencyKey,
-          },
-        },
-      });
-      if (existingKey && existingKey.expiresAt > new Date()) {
-        if (existingKey.requestHash !== requestHash) {
-          throw new UnprocessableEntityException({
-            code: 'IDEMPOTENCY_KEY_CONFLICT',
-            message:
-              "Cette clé d'idempotence a déjà été utilisée avec des paramètres différents.",
-          });
-        }
-        if (existingKey.responseBody) {
-          return existingKey.responseBody;
-        }
-      }
-    }
-
     const quote = await this.computeQuote(dto.corridorId, dto.principalOriginMinor);
 
-    // Verification cryptographique du devis signe (Audit H2)
-    if (dto.quoteToken) {
-      const verifiedQuote = verifyQuoteToken(dto.quoteToken);
-      const matches =
-        verifiedQuote !== null &&
-        verifiedQuote.corridorId === quote.corridorId &&
-        verifiedQuote.principalOriginMinor === quote.principalOriginMinor.toString() &&
-        verifiedQuote.rateVersionId === quote.rateVersionId &&
-        verifiedQuote.feeRuleVersionId === quote.feeRuleVersionId &&
-        verifiedQuote.netPayoutDestinationMinor ===
-          quote.netPayoutDestinationMinor.toString();
+    // Verification cryptographique OBLIGATOIRE du devis signe (Audit H2 + Re-Audit N7)
+    const verifiedQuote = verifyQuoteToken(dto.quoteToken);
+    const matches =
+      verifiedQuote !== null &&
+      verifiedQuote.corridorId === quote.corridorId &&
+      verifiedQuote.principalOriginMinor === quote.principalOriginMinor.toString() &&
+      verifiedQuote.rateVersionId === quote.rateVersionId &&
+      verifiedQuote.feeRuleVersionId === quote.feeRuleVersionId &&
+      verifiedQuote.netPayoutDestinationMinor ===
+        quote.netPayoutDestinationMinor.toString();
 
-      if (!matches) {
-        throw new ConflictException({
-          code: 'QUOTE_EXPIRED',
-          message:
-            'Le devis a expiré ou les conditions tarifaires ont changé. Veuillez recalculer le devis avant de valider.',
-        });
-      }
+    if (!matches) {
+      throw new ConflictException({
+        code: 'QUOTE_EXPIRED',
+        message:
+          'Le devis a expiré ou les conditions tarifaires ont changé. Veuillez recalculer le devis avant de valider.',
+      });
     }
     const corridor = await this.prisma.corridor.findUniqueOrThrow({
       where: { id: dto.corridorId },
@@ -368,7 +362,46 @@ export class TransfersService {
       ? TransferStatus.AVAILABLE_FOR_PAYOUT
       : TransferStatus.PENDING_DESTINATION_SETTLEMENT;
 
-    const result = await this.prisma.$transaction(async (tx) => {
+    const txOutcome = await this.prisma.$transaction(async (tx) => {
+      // Re-Audit N3 : verrou transactionnel atomique sur la cle d'idempotence (anti-double transfert concurrent)
+      if (idempotencyKey) {
+        const lockKey = `${actor.id}:${endpoint}:${idempotencyKey}`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+        const existingKey = await tx.idempotencyKey.findUnique({
+          where: {
+            actorId_endpoint_key: {
+              actorId: actor.id,
+              endpoint,
+              key: idempotencyKey,
+            },
+          },
+        });
+        if (existingKey) {
+          if (existingKey.expiresAt > new Date()) {
+            if (existingKey.requestHash !== requestHash) {
+              throw new UnprocessableEntityException({
+                code: 'IDEMPOTENCY_KEY_CONFLICT',
+                message:
+                  "Cette clé d'idempotence a déjà été utilisée avec des paramètres différents.",
+              });
+            }
+            if (existingKey.responseBody) {
+              return { replayed: true as const, body: existingKey.responseBody };
+            }
+          } else {
+            await tx.idempotencyKey.delete({
+              where: {
+                actorId_endpoint_key: {
+                  actorId: actor.id,
+                  endpoint,
+                  key: idempotencyKey,
+                },
+              },
+            });
+          }
+        }
+      }
+
       // Verrouiller le compte de liquidite d'origine de l'operateur
       let originAccount = await tx.liquidityAccount.findUnique({
         where: {
@@ -535,15 +568,9 @@ export class TransfersService {
             typeof v === 'bigint' ? v.toString() : v,
           ),
         );
-        await tx.idempotencyKey.upsert({
-          where: {
-            actorId_endpoint_key: {
-              actorId: actor.id,
-              endpoint,
-              key: idempotencyKey,
-            },
-          },
-          create: {
+        // Re-Audit N3 : create strict sous verrou advisory (jamais upsert)
+        await tx.idempotencyKey.create({
+          data: {
             key: idempotencyKey,
             actorId: actor.id,
             endpoint,
@@ -552,17 +579,16 @@ export class TransfersService {
             responseBody: serializedBody,
             expiresAt: new Date(Date.now() + 24 * 3600 * 1000),
           },
-          update: {
-            requestHash,
-            responseCode: 201,
-            responseBody: serializedBody,
-            expiresAt: new Date(Date.now() + 24 * 3600 * 1000),
-          },
         });
       }
 
-      return transfer;
+      return { replayed: false as const, transfer };
     }, { timeout: 25000, maxWait: 10000 });
+
+    if (txOutcome.replayed) {
+      return txOutcome.body;
+    }
+    const result = txOutcome.transfer;
 
     // Notifications, SMS & WhatsApp POST-COMMIT (ne bloque ni ne ralentit la transaction SQL — Audit H6/H9)
     const netFormatted = formatMoneyDisplay(
@@ -632,18 +658,19 @@ export class TransfersService {
       limit?: number;
     },
   ) {
+    this.assertBusinessRole(user);
     const take = parseLimit(filters?.limit, 50, 200);
     const search = filters?.search?.trim();
 
     const scopeWhere =
-      user.role === UserRole.OPERATOR
-        ? {
+      user.role === UserRole.OWNER
+        ? {}
+        : {
             OR: [
               { originOperatorId: user.id },
               ...(user.countryId ? [{ destinationCountryId: user.countryId }] : []),
             ],
-          }
-        : {};
+          };
 
     const rows = await this.prisma.transfer.findMany({
       where: {
@@ -721,26 +748,32 @@ export class TransfersService {
       take,
     });
 
-    // Masquage des pieces d'identite en liste operateur (Audit H3)
-    if (user.role === UserRole.OPERATOR) {
-      return rows.map((row) => ({
-        ...row,
-        sender: {
-          ...row.sender,
-          idNumber: maskIdNumber(row.sender.idNumber),
-        },
-        beneficiary: {
-          ...row.beneficiary,
-          hasRegisteredIdNumber: Boolean(row.beneficiary.idNumber),
-          idNumber: maskIdNumber(row.beneficiary.idNumber),
-        },
-      }));
-    }
-
-    return rows;
+    // Re-Audit N16 : dechiffrer cote serveur pour OWNER, masquer pour OPERATOR (jamais enc:...)
+    return rows.map((row) => ({
+      ...row,
+      sender: {
+        ...row.sender,
+        idNumber: formatIdNumberForRole(row.sender.idNumber, user.role),
+      },
+      beneficiary: {
+        ...row.beneficiary,
+        hasRegisteredIdNumber: Boolean(row.beneficiary.idNumber),
+        idNumber: formatIdNumberForRole(row.beneficiary.idNumber, user.role),
+      },
+      payout: row.payout
+        ? {
+            ...row.payout,
+            beneficiaryIdNumber: formatIdNumberForRole(
+              row.payout.beneficiaryIdNumber,
+              user.role,
+            ),
+          }
+        : null,
+    }));
   }
 
   async getTransferById(id: string, user: AuthenticatedUser) {
+    this.assertBusinessRole(user);
     const transfer = await this.prisma.transfer.findUnique({
       where: { id },
       include: {
@@ -773,7 +806,34 @@ export class TransfersService {
     ) {
       throw new ForbiddenException('Accès non autorisé à ce transfert');
     }
-    return transfer;
+
+    // Re-Audit N8 + N16 : masquer les codes/QR de tickets pour les operateurs en detail,
+    // et dechiffrer (OWNER) / masquer (OPERATOR) les numeros de pieces d'identite
+    return {
+      ...transfer,
+      sender: {
+        ...transfer.sender,
+        idNumber: formatIdNumberForRole(transfer.sender.idNumber, user.role),
+      },
+      beneficiary: {
+        ...transfer.beneficiary,
+        hasRegisteredIdNumber: Boolean(transfer.beneficiary.idNumber),
+        idNumber: formatIdNumberForRole(transfer.beneficiary.idNumber, user.role),
+      },
+      tickets:
+        user.role === UserRole.OPERATOR
+          ? transfer.tickets.map(({ code: _c, qrPayload: _q, ...safeTicket }) => safeTicket)
+          : transfer.tickets,
+      payout: transfer.payout
+        ? {
+            ...transfer.payout,
+            beneficiaryIdNumber: formatIdNumberForRole(
+              transfer.payout.beneficiaryIdNumber,
+              user.role,
+            ),
+          }
+        : null,
+    };
   }
 
   async transitionStatus(
@@ -865,6 +925,24 @@ export class TransfersService {
             await tx.$queryRaw`
               SELECT id FROM "LiquidityAccount" WHERE id = ${originAcc.id} FOR UPDATE
             `;
+            const lockedOriginAcc = await tx.liquidityAccount.findUniqueOrThrow({
+              where: { id: originAcc.id },
+              include: { currency: true },
+            });
+            // Re-Audit N9 : verifier le solde disponible avant remboursement pour eviter P2004 / 500
+            const availableOrigin =
+              lockedOriginAcc.calculatedBalanceMinor -
+              lockedOriginAcc.reservedBalanceMinor;
+            if (availableOrigin < snap.totalPaidOriginMinor) {
+              throw new ConflictException({
+                code: 'INSUFFICIENT_BALANCE_FOR_REFUND',
+                message:
+                  "Solde disponible insuffisant en caisse d'origine pour rembourser cette annulation. Régularisez d'abord la caisse.",
+                requiredMinor: snap.totalPaidOriginMinor.toString(),
+                availableMinor: availableOrigin.toString(),
+              });
+            }
+
             const updatedAcc = await tx.liquidityAccount.update({
               where: { id: originAcc.id },
               data: {
@@ -962,6 +1040,7 @@ export class TransfersService {
 
   // ---------------- TICKETS DE RETRAIT (Section 8) ----------------
   async issueTicket(transferId: string, actor: AuthenticatedUser) {
+    this.assertBusinessRole(actor);
     if (!actor.agencyId) {
       throw new ForbiddenException('Agence requise pour émettre un ticket');
     }
@@ -1049,6 +1128,7 @@ export class TransfersService {
    * - La validation d'un ticket NE VAUT JAMAIS PAIEMENT et NE DEBITE AUCUNE CAISSE.
    */
   async validateTicket(codeInput: string, actor: AuthenticatedUser) {
+    this.assertBusinessRole(actor);
     const code = String(codeInput ?? '').trim().toUpperCase();
     if (!/^TKT-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code)) {
       throw new BadRequestException('Format de code ticket invalide');
@@ -1085,6 +1165,18 @@ export class TransfersService {
           ticket.transfer.destinationCountryId !== actor.countryId
         ) {
           throw new ForbiddenException('Ce ticket ne concerne pas votre pays');
+        }
+
+        // Re-Audit N8 : interdire l'auto-validation du ticket par l'operateur emetteur
+        if (
+          actor.role === UserRole.OPERATOR &&
+          ticket.issuerOperatorId === actor.id
+        ) {
+          throw new ForbiddenException({
+            code: 'TICKET_SELF_VALIDATION_FORBIDDEN',
+            message:
+              "L'opérateur qui a émis ce ticket ne peut pas le valider lui-même. Un autre opérateur doit confirmer la présentation par le bénéficiaire.",
+          });
         }
 
         // Garde stricte de machine d'etats sur le transfert (empeche resurrection CANCELLED / UNDER_REVIEW / PAID)
@@ -1172,6 +1264,7 @@ export class TransfersService {
     actor: AuthenticatedUser,
     idempotencyKey?: string,
   ) {
+    this.assertBusinessRole(actor);
     const dto = validateWithZod(executePayoutSchema, rawDto);
 
     if (!dto.beneficiaryIdVerified) {
@@ -1186,31 +1279,46 @@ export class TransfersService {
     const endpoint = `POST /transfers/${transferId}/payout`;
     const requestHash = sha256Hex(JSON.stringify(dto));
 
-    if (idempotencyKey) {
-      const existing = await this.prisma.idempotencyKey.findUnique({
-        where: {
-          actorId_endpoint_key: {
-            actorId: actor.id,
-            endpoint,
-            key: idempotencyKey,
+    const txOutcome = await this.prisma.$transaction(async (tx) => {
+      // Re-Audit N3 : verrou transactionnel atomique sur la cle d'idempotence
+      if (idempotencyKey) {
+        const lockKey = `${actor.id}:${endpoint}:${idempotencyKey}`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+        const existing = await tx.idempotencyKey.findUnique({
+          where: {
+            actorId_endpoint_key: {
+              actorId: actor.id,
+              endpoint,
+              key: idempotencyKey,
+            },
           },
-        },
-      });
-      if (existing && existing.expiresAt > new Date()) {
-        if (existing.requestHash !== requestHash) {
-          throw new UnprocessableEntityException({
-            code: 'IDEMPOTENCY_KEY_CONFLICT',
-            message:
-              "Cette clé d'idempotence a déjà été utilisée avec des paramètres de paiement différents.",
-          });
-        }
-        if (existing.responseBody) {
-          return existing.responseBody;
+        });
+        if (existing) {
+          if (existing.expiresAt > new Date()) {
+            if (existing.requestHash !== requestHash) {
+              throw new UnprocessableEntityException({
+                code: 'IDEMPOTENCY_KEY_CONFLICT',
+                message:
+                  "Cette clé d'idempotence a déjà été utilisée avec des paramètres de paiement différents.",
+              });
+            }
+            if (existing.responseBody) {
+              return { replayed: true as const, body: existing.responseBody };
+            }
+          } else {
+            await tx.idempotencyKey.delete({
+              where: {
+                actorId_endpoint_key: {
+                  actorId: actor.id,
+                  endpoint,
+                  key: idempotencyKey,
+                },
+              },
+            });
+          }
         }
       }
-    }
 
-    const { payout, postCommit } = await this.prisma.$transaction(async (tx) => {
       // 1. Verrou atomique pessimiste sur le transfert
       const lockTransfer = await tx.$queryRaw<Array<{ id: string }>>`
         SELECT id FROM "Transfer" WHERE id = ${transferId} FOR UPDATE
@@ -1552,24 +1660,11 @@ export class TransfersService {
             typeof v === 'bigint' ? v.toString() : v,
           ),
         );
-        await tx.idempotencyKey.upsert({
-          where: {
-            actorId_endpoint_key: {
-              actorId: actor.id,
-              endpoint,
-              key: idempotencyKey,
-            },
-          },
-          create: {
+        await tx.idempotencyKey.create({
+          data: {
             key: idempotencyKey,
             actorId: actor.id,
             endpoint,
-            requestHash,
-            responseCode: 201,
-            responseBody: serializedPayout,
-            expiresAt: new Date(Date.now() + 24 * 3600 * 1000),
-          },
-          update: {
             requestHash,
             responseCode: 201,
             responseBody: serializedPayout,
@@ -1579,6 +1674,7 @@ export class TransfersService {
       }
 
       return {
+        replayed: false as const,
         payout,
         postCommit: {
           reference: transfer.reference,
@@ -1595,6 +1691,11 @@ export class TransfersService {
         },
       };
     }, { timeout: 25000, maxWait: 10000 });
+
+    if (txOutcome.replayed) {
+      return txOutcome.body;
+    }
+    const { payout, postCommit } = txOutcome;
 
     // Notifications, alertes solde bas, SMS & WhatsApp POST-COMMIT (H6/H9)
     const notifTasks: Array<Promise<unknown>> = [
@@ -1718,6 +1819,16 @@ export class TransfersService {
     if (!latestTicket) {
       throw new NotFoundException(
         'Aucun ticket de retrait actif trouvé pour ce transfert',
+      );
+    }
+
+    // Re-Audit N8 : limiter le telechargement du ticket PDF a l'operateur emetteur ou au proprietaire
+    if (
+      user.role === UserRole.OPERATOR &&
+      latestTicket.issuerOperatorId !== user.id
+    ) {
+      throw new ForbiddenException(
+        "Seul l'opérateur émetteur ou le propriétaire peut télécharger le PDF de ce ticket",
       );
     }
 

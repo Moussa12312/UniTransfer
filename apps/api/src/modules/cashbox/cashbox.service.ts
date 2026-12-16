@@ -77,6 +77,14 @@ export class CashboxService {
     private readonly notifications: NotificationsService,
   ) {}
 
+  private assertBusinessRole(user: AuthenticatedUser) {
+    if (user.role !== UserRole.OWNER && user.role !== UserRole.OPERATOR) {
+      throw new ForbiddenException(
+        'Accès réservé aux rôles métier (Propriétaire / Opérateur)',
+      );
+    }
+  }
+
   async listAccounts(
     user: AuthenticatedUser,
     filters?: {
@@ -86,6 +94,7 @@ export class CashboxService {
       currencyCode?: string;
     },
   ) {
+    this.assertBusinessRole(user);
     const where =
       user.role === UserRole.OPERATOR
         ? { operatorId: user.id, isActive: true }
@@ -131,6 +140,7 @@ export class CashboxService {
       limit?: number;
     },
   ) {
+    this.assertBusinessRole(user);
     const parsedLimit = Number.isFinite(filters?.limit) ? filters!.limit! : 50;
     const take = Math.min(Math.max(parsedLimit, 1), 200);
     return this.prisma.cashMovement.findMany({
@@ -161,6 +171,7 @@ export class CashboxService {
     user: AuthenticatedUser,
     status?: DepositRequestStatus,
   ) {
+    this.assertBusinessRole(user);
     return this.prisma.cashDepositRequest.findMany({
       where: {
         ...(user.role === UserRole.OPERATOR ? { requestedById: user.id } : {}),
@@ -186,6 +197,7 @@ export class CashboxService {
     user: AuthenticatedUser,
     status?: DeclarationStatus,
   ) {
+    this.assertBusinessRole(user);
     return this.prisma.balanceDeclaration.findMany({
       where: {
         ...(user.role === UserRole.OPERATOR ? { operatorId: user.id } : {}),
@@ -210,6 +222,7 @@ export class CashboxService {
    * N'augmente JAMAIS artificiellement le solde calcule sans depot ou rapprochement valide.
    */
   async declareOpening(rawDto: unknown, actor: AuthenticatedUser) {
+    this.assertBusinessRole(actor);
     const dto = validateWithZod(openingSchema, rawDto);
     const declaredMinor = BigInt(dto.declaredMinor);
 
@@ -278,6 +291,7 @@ export class CashboxService {
    * - En dessous du seuil (ou par le Proprietaire) : credit atomique immediat + audit + notification.
    */
   async recordDeposit(rawDto: unknown, actor: AuthenticatedUser) {
+    this.assertBusinessRole(actor);
     const dto = validateWithZod(depositSchema, rawDto);
     const amountMinor = BigInt(dto.amountMinor);
 
@@ -311,11 +325,45 @@ export class CashboxService {
           account.currency.symbol,
         );
 
-        const threshold = account.paymentMethod.depositApprovalThresholdMinor;
-        const requiresOwnerApproval =
+        // Re-Audit N10 : separer preuve obligatoire et approbation proprietaire,
+        // et cumuler les depots journaliers de l'operateur pour bloquer le fractionnement
+        if (
           actor.role === UserRole.OPERATOR &&
-          (account.paymentMethod.alwaysRequireProof ||
-            (threshold > 0n && amountMinor >= threshold));
+          account.paymentMethod.alwaysRequireProof &&
+          !dto.referenceExternal?.trim()
+        ) {
+          throw new BadRequestException(
+            'Une référence de preuve externe est obligatoire pour ce moyen de paiement',
+          );
+        }
+
+        const threshold = account.paymentMethod.depositApprovalThresholdMinor;
+        let exceedsThreshold = false;
+        if (actor.role === UserRole.OPERATOR && threshold > 0n) {
+          if (amountMinor >= threshold) {
+            exceedsThreshold = true;
+          } else if (typeof tx.cashDepositRequest?.aggregate === 'function') {
+            const startOfDay = new Date();
+            startOfDay.setUTCHours(0, 0, 0, 0);
+            const agg = await tx.cashDepositRequest.aggregate({
+              where: {
+                requestedById: actor.id,
+                liquidityAccountId: account.id,
+                status: {
+                  in: [DepositRequestStatus.APPROVED, DepositRequestStatus.PENDING],
+                },
+                createdAt: { gte: startOfDay },
+              },
+              _sum: { amountMinor: true },
+            });
+            const todayTotal = agg?._sum?.amountMinor ?? 0n;
+            if (todayTotal + amountMinor >= threshold) {
+              exceedsThreshold = true;
+            }
+          }
+        }
+        const requiresOwnerApproval =
+          actor.role === UserRole.OPERATOR && exceedsThreshold;
 
         if (requiresOwnerApproval) {
           const req = await tx.cashDepositRequest.create({
@@ -609,6 +657,7 @@ export class CashboxService {
    * Sortie de caisse categorisee avec validation Zod stricte du type (C4).
    */
   async recordOutflow(rawDto: unknown, actor: AuthenticatedUser) {
+    this.assertBusinessRole(actor);
     const dto = validateWithZod(outflowSchema, rawDto);
     const amountMinor = BigInt(dto.amountMinor);
 
@@ -700,6 +749,7 @@ export class CashboxService {
    * Rapprochement et declaration d'ecart (Section 9.7).
    */
   async declareReconciliation(rawDto: unknown, actor: AuthenticatedUser) {
+    this.assertBusinessRole(actor);
     const dto = validateWithZod(reconciliationSchema, rawDto);
     const declaredMinor = BigInt(dto.declaredMinor);
 
@@ -793,8 +843,32 @@ export class CashboxService {
         SELECT id FROM "LiquidityAccount" WHERE id = ${decl.liquidityAccountId} FOR UPDATE
       `;
 
+      const lockedAcc = await tx.liquidityAccount.findUniqueOrThrow({
+        where: { id: decl.liquidityAccountId },
+      });
+
       let correctionMovement = null;
       if (dto.decision === 'APPLY_ADJUSTMENT' && decl.discrepancyMinor !== 0n) {
+        // Re-Audit N4 : refuser l'ajustement si le solde a evolue depuis la declaration
+        if (lockedAcc.calculatedBalanceMinor !== decl.calculatedMinor) {
+          throw new ConflictException({
+            code: 'BALANCE_CHANGED_SINCE_DECLARATION',
+            message:
+              'Le solde de la caisse a changé depuis cette déclaration. Demandez une nouvelle déclaration de rapprochement avant ajustement.',
+          });
+        }
+        // Re-Audit N9 : verifier que l'ajustement negatif ne viole pas reserved <= calculated ni calculated >= 0
+        if (decl.discrepancyMinor < 0n) {
+          const nextCalc = lockedAcc.calculatedBalanceMinor + decl.discrepancyMinor;
+          if (nextCalc < 0n || nextCalc < lockedAcc.reservedBalanceMinor) {
+            throw new ConflictException({
+              code: 'INSUFFICIENT_BALANCE_FOR_ADJUSTMENT',
+              message:
+                'Ajustement négatif impossible : des fonds sont réservés ou le solde deviendrait négatif.',
+            });
+          }
+        }
+
         const updatedAcc = await tx.liquidityAccount.update({
           where: { id: decl.liquidityAccountId },
           data: {

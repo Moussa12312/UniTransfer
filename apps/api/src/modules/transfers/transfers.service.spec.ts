@@ -1,12 +1,19 @@
-import { ConflictException, UnprocessableEntityException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  UnprocessableEntityException,
+} from '@nestjs/common';
 import {
   CashMovementType,
+  CorridorStatus,
   TicketStatus,
   TransferStatus,
   UserRole,
   WithdrawalMode,
 } from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
+import { signQuoteToken } from '../../common/utils/crypto.util';
 import { TransfersService } from './transfers.service';
 
 describe('TransfersService — Non-régression C2, H1, H3 & anti-double paiement', () => {
@@ -176,6 +183,12 @@ describe('TransfersService — Non-régression C2, H1, H3 & anti-double paiement
           id: 'acc-1',
           currency: { decimals: 0, symbol: 'FCFA' },
         }),
+        findUniqueOrThrow: vi.fn().mockResolvedValue({
+          id: 'acc-1',
+          calculatedBalanceMinor: 1_000_000n,
+          reservedBalanceMinor: 0n,
+          currency: { decimals: 0, symbol: 'FCFA' },
+        }),
         update: updateAccount,
       },
       cashMovement: { create: createMovement },
@@ -318,20 +331,9 @@ describe('TransfersService — Non-régression C2, H1, H3 & anti-double paiement
     expect(notifyOwners).toHaveBeenCalled();
   });
 
-  it('H7: rejette en 422 si une même clé idempotency est réutilisée avec un payload différent', async () => {
+  it('N7: createTransfer sans quoteToken est refusé en 400 BadRequestException', async () => {
     const service = new TransfersService(
-      {
-        idempotencyKey: {
-          findUnique: vi.fn().mockResolvedValue({
-            key: 'idem-123',
-            actorId: opActor.id,
-            endpoint: 'POST /transfers',
-            requestHash: 'different-sha256-hash',
-            responseBody: { id: 'old-trf' },
-            expiresAt: new Date(Date.now() + 3600_000),
-          }),
-        },
-      } as never,
+      {} as never,
       { log: vi.fn() } as never,
       {} as never,
     );
@@ -348,8 +350,216 @@ describe('TransfersService — Non-régression C2, H1, H3 & anti-double paiement
           confirmFundsReceived: true,
         },
         opActor,
-        'idem-123',
+        'idem-no-quote',
       ),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('N3 + H7: rejette en 422 sous verrou advisory si une clé idempotency est réutilisée avec un payload différent, et rejoue sans doublon si identique', async () => {
+    const validQuoteToken = signQuoteToken({
+      corridorId: CORRIDOR_UUID,
+      principalOriginMinor: '10000',
+      rateVersionId: 'rate-1',
+      feeRuleVersionId: 'fee-1',
+      netPayoutDestinationMinor: '65596',
+      exp: Date.now() + 60_000,
+    });
+
+    const baseCorridor = {
+      id: CORRIDOR_UUID,
+      name: 'France -> Mali',
+      status: CorridorStatus.ACTIVE,
+      originCountryId: 'country-ml',
+      destinationCountryId: 'country-fr',
+      originCurrencyCode: 'EUR',
+      destinationCurrencyCode: 'XOF',
+      minAmountOriginMinor: 100n,
+      maxAmountOriginMinor: 1_000_000n,
+      allowedWithdrawalModes: [WithdrawalMode.DIRECT],
+      autoAvailableOnOriginReceipt: true,
+      exchangeRates: [{ id: 'rate-1', rate: { toString: () => '655.957' } }],
+      feeRules: [
+        {
+          id: 'fee-1',
+          feeFixedOriginMinor: 0n,
+          feePercentBps: 0,
+          commissionFixedOriginMinor: 0n,
+          commissionPercentBps: 0,
+        },
+      ],
+    };
+
+    const createTransferRecord = vi.fn();
+    const txMismatch = {
+      $executeRaw: vi.fn().mockResolvedValue(1),
+      idempotencyKey: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'ik-1',
+          key: 'idem-123',
+          actorId: opActor.id,
+          endpoint: 'POST /transfers',
+          requestHash: 'different-sha256-hash',
+          responseBody: { id: 'old-trf' },
+          expiresAt: new Date(Date.now() + 3600_000),
+        }),
+      },
+      transfer: { create: createTransferRecord },
+    };
+
+    const prismaBase = {
+      corridor: {
+        findUnique: vi.fn().mockResolvedValue(baseCorridor),
+        findUniqueOrThrow: vi.fn().mockResolvedValue(baseCorridor),
+      },
+      currency: {
+        findUniqueOrThrow: vi.fn().mockImplementation(({ where }: { where: { code: string } }) =>
+          where.code === 'EUR'
+            ? { code: 'EUR', decimals: 2, symbol: '€' }
+            : { code: 'XOF', decimals: 0, symbol: 'FCFA' },
+        ),
+      },
+      paymentMethod: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: PM_UUID,
+          isActive: true,
+          countryId: 'country-ml',
+          currencyCode: 'EUR',
+        }),
+      },
+      operatorPaymentMethod: {
+        findUnique: vi.fn().mockResolvedValue({ isActive: true }),
+      },
+      $transaction: vi.fn((cb: (tx: unknown) => Promise<unknown>) => cb(txMismatch)),
+    };
+
+    const service = new TransfersService(
+      prismaBase as never,
+      { log: vi.fn() } as never,
+      {} as never,
+    );
+
+    const payload = {
+      corridorId: CORRIDOR_UUID,
+      principalOriginMinor: '10000',
+      originPaymentMethodId: PM_UUID,
+      withdrawalMode: WithdrawalMode.DIRECT,
+      sender: { firstName: 'Jean', lastName: 'Dupont', phone: '+33600000001' },
+      beneficiary: { firstName: 'Moussa', lastName: 'Keita', phone: '+22370000001' },
+      confirmFundsReceived: true,
+      quoteToken: validQuoteToken,
+    };
+
+    await expect(
+      service.createTransfer(payload, opActor, 'idem-123'),
     ).rejects.toThrow(UnprocessableEntityException);
+    expect(txMismatch.$executeRaw).toHaveBeenCalled();
+    expect(createTransferRecord).not.toHaveBeenCalled();
+
+    // Rejeu identique : doit renvoyer la reponse mise en cache sans creer un 2e transfert
+    const { sha256Hex } = await import('../../common/utils/crypto.util');
+    const exactHash = sha256Hex(JSON.stringify(payload));
+    const txReplay = {
+      $executeRaw: vi.fn().mockResolvedValue(1),
+      idempotencyKey: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'ik-1',
+          key: 'idem-123',
+          actorId: opActor.id,
+          endpoint: 'POST /transfers',
+          requestHash: exactHash,
+          responseBody: { id: 'cached-trf', reference: 'UT-CACHED-1' },
+          expiresAt: new Date(Date.now() + 3600_000),
+        }),
+      },
+      transfer: { create: createTransferRecord },
+    };
+    prismaBase.$transaction = vi.fn((cb: (tx: unknown) => Promise<unknown>) => cb(txReplay));
+
+    const replayed = await service.createTransfer(payload, opActor, 'idem-123');
+    expect(replayed).toEqual({ id: 'cached-trf', reference: 'UT-CACHED-1' });
+    expect(createTransferRecord).not.toHaveBeenCalled();
+  });
+
+  it('N9: annulation refusée en 409 lisible (INSUFFICIENT_BALANCE_FOR_REFUND) si le solde disponible ne couvre pas le remboursement', async () => {
+    const updateAccount = vi.fn();
+    const txMock = {
+      $queryRaw: vi.fn().mockResolvedValue([{ id: 'trf-1' }]),
+      transfer: {
+        findUniqueOrThrow: vi.fn().mockResolvedValue({
+          id: 'trf-1',
+          reference: 'UT-261216-LOW',
+          status: TransferStatus.AVAILABLE_FOR_PAYOUT,
+          originCountryId: 'country-ml',
+          originAgencyId: 'agency-bko',
+          originOperatorId: 'op-1',
+          originPaymentMethodId: 'pm-cash',
+          destinationCountryId: 'country-fr',
+          payout: null,
+          financialSnapshot: {
+            originCurrencyCode: 'XOF',
+            totalPaidOriginMinor: 500_000n,
+          },
+        }),
+      },
+      withdrawalTicket: { updateMany: vi.fn() },
+      liquidityAccount: {
+        findUnique: vi.fn().mockResolvedValue({ id: 'acc-1' }),
+        findUniqueOrThrow: vi.fn().mockResolvedValue({
+          id: 'acc-1',
+          calculatedBalanceMinor: 300_000n,
+          reservedBalanceMinor: 100_000n,
+          currency: { decimals: 0, symbol: 'FCFA' },
+        }),
+        update: updateAccount,
+      },
+    };
+
+    const service = new TransfersService(
+      { $transaction: vi.fn((cb: (tx: unknown) => Promise<unknown>) => cb(txMock)) } as never,
+      { log: vi.fn() } as never,
+      {} as never,
+    );
+
+    await expect(
+      service.transitionStatus(
+        'trf-1',
+        TransferStatus.CANCELLED,
+        'Annulation demandée par le client en agence',
+        ownerActor,
+      ),
+    ).rejects.toThrow(ConflictException);
+    expect(updateAccount).not.toHaveBeenCalled();
+  });
+
+  it('N8: validateTicket interdit l’auto-validation par l’opérateur émetteur du ticket (403)', async () => {
+    const txMock = {
+      withdrawalTicket: {
+        findUnique: vi.fn().mockResolvedValue({ id: 'tkt-self', transferId: 'trf-1' }),
+        findUniqueOrThrow: vi.fn().mockResolvedValue({
+          id: 'tkt-self',
+          code: 'TKT-SELF-2345-EFGH',
+          transferId: 'trf-1',
+          issuerOperatorId: opActor.id,
+          status: TicketStatus.VALID,
+          expiresAt: new Date(Date.now() + 3600_000),
+          transfer: {
+            id: 'trf-1',
+            status: TransferStatus.TICKET_ISSUED,
+            destinationCountryId: 'country-ml',
+          },
+        }),
+      },
+      $queryRaw: vi.fn().mockResolvedValue([{ id: 'trf-1' }]),
+    };
+
+    const service = new TransfersService(
+      { $transaction: vi.fn((cb: (tx: unknown) => Promise<unknown>) => cb(txMock)) } as never,
+      { log: vi.fn() } as never,
+      {} as never,
+    );
+
+    await expect(
+      service.validateTicket('TKT-SELF-2345-EFGH', opActor),
+    ).rejects.toThrow(ForbiddenException);
   });
 });

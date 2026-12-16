@@ -289,6 +289,7 @@ export class OperatorsService {
         where: { id },
         data: {
           passwordHash,
+          mustChangePassword: true,
           failedLoginAttempts: 0,
           lockedUntil: null,
         },
@@ -306,7 +307,11 @@ export class OperatorsService {
           action: 'OPERATOR_PASSWORD_RESET',
           entityType: 'User',
           entityId: id,
-          afterJson: { sessionsRevoked: true, unlocked: true },
+          afterJson: {
+            sessionsRevoked: true,
+            unlocked: true,
+            mustChangePassword: true,
+          },
           reason: dto.reason ?? 'Réinitialisation mot de passe par le propriétaire',
         },
         tx,
@@ -320,7 +325,8 @@ export class OperatorsService {
   }
 
   /**
-   * Deverrouillage explicite d'un compte operateur apres tentatives echouees (Audit H4).
+   * Deverrouillage explicite d'un compte operateur apres tentatives echouees (Audit H4 + Re-Audit N12).
+   * Ne reactive JAMAIS un compte suspendu ou bloque pour fraude.
    */
   async unlockOperator(
     id: string,
@@ -337,7 +343,6 @@ export class OperatorsService {
       const u = await tx.user.update({
         where: { id },
         data: {
-          status: AccountStatus.ACTIVE,
           failedLoginAttempts: 0,
           lockedUntil: null,
         },
@@ -360,6 +365,55 @@ export class OperatorsService {
             failedLoginAttempts: 0,
             lockedUntil: null,
           },
+          reason: dto.reason,
+        },
+        tx,
+      );
+
+      return u;
+    });
+
+    const { passwordHash: _p, mfaSecretEncrypted: _m, ...safe } = updated;
+    return safe;
+  }
+
+  /**
+   * Reinitialisation MFA d'un operateur ayant perdu son telephone (Re-Audit N12).
+   */
+  async resetOperatorMfa(
+    id: string,
+    body: unknown,
+    actor: AuthenticatedUser,
+  ) {
+    const dto = validateWithZod(unlockOperatorSchema, body);
+    const target = await this.prisma.user.findUnique({ where: { id } });
+    if (!target || target.role !== UserRole.OPERATOR) {
+      throw new NotFoundException('Opérateur introuvable');
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const u = await tx.user.update({
+        where: { id },
+        data: {
+          mfaEnabled: false,
+          mfaSecretEncrypted: null,
+        },
+      });
+
+      await tx.userSession.updateMany({
+        where: { userId: id, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+
+      await this.audit.log(
+        {
+          actorId: actor.id,
+          actorRole: actor.role,
+          action: 'OPERATOR_MFA_RESET',
+          entityType: 'User',
+          entityId: id,
+          beforeJson: { mfaEnabled: target.mfaEnabled },
+          afterJson: { mfaEnabled: false, sessionsRevoked: true },
           reason: dto.reason,
         },
         tx,
@@ -459,7 +513,25 @@ export class OperatorsService {
     }
 
     return this.prisma.$transaction(async (tx) => {
+      // Re-Audit N13 : refuser changement d'agence ou retrait de moyen de paiement tant que des soldes restent non nuls
       if (dto.agencyId && dto.agencyId !== op.agencyId) {
+        const nonZeroAgencyBalances = await tx.liquidityAccount.count({
+          where: {
+            operatorId: id,
+            agencyId: op.agencyId ?? undefined,
+            OR: [
+              { calculatedBalanceMinor: { not: 0n } },
+              { reservedBalanceMinor: { not: 0n } },
+            ],
+          },
+        });
+        if (nonZeroAgencyBalances > 0) {
+          throw new ConflictException({
+            code: 'OPERATOR_AGENCY_HAS_NONZERO_BALANCES',
+            message:
+              "Impossible de changer l'agence de cet opérateur tant que ses caisses actuelles ont un solde non nul ou réservé. Transférez ou remettez les soldes à zéro d'abord.",
+          });
+        }
         await tx.user.update({
           where: { id },
           data: { agencyId: nextAgencyId },
@@ -468,6 +540,24 @@ export class OperatorsService {
 
       if (validMethods && nextAgencyId) {
         const activeIds = validMethods.map((m) => m.id);
+        const nonZeroRemovedMethods = await tx.liquidityAccount.count({
+          where: {
+            operatorId: id,
+            paymentMethodId: { notIn: activeIds },
+            OR: [
+              { calculatedBalanceMinor: { not: 0n } },
+              { reservedBalanceMinor: { not: 0n } },
+            ],
+          },
+        });
+        if (nonZeroRemovedMethods > 0) {
+          throw new ConflictException({
+            code: 'OPERATOR_METHOD_HAS_NONZERO_BALANCES',
+            message:
+              "Impossible de retirer un moyen de paiement tant que la caisse associée a un solde non nul ou réservé.",
+          });
+        }
+
         await tx.operatorPaymentMethod.updateMany({
           where: { userId: id, paymentMethodId: { notIn: activeIds } },
           data: { isActive: false },

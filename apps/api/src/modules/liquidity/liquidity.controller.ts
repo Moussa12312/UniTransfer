@@ -21,6 +21,7 @@ import { LiquidityService } from './liquidity.service';
 @ApiTags('Transferts de Liquidités & Litiges')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(UserRole.OWNER, UserRole.OPERATOR)
 @Controller('liquidity')
 export class LiquidityController {
   constructor(private readonly service: LiquidityService) {}

@@ -1,12 +1,15 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import {
   LiquidityRequestStatus,
+  NotificationCategory,
+  NotificationSeverity,
   ReservationStatus,
   TicketStatus,
   TransferStatus,
 } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { NotificationsService } from '../notifications/notifications.service';
 
 /**
  * Tache planifiee d'expiration automatique & nettoyage (Audit H10).
@@ -19,7 +22,10 @@ export class ExpiryService {
   private readonly logger = new Logger(ExpiryService.name);
   private isRunning = false;
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly notifications?: NotificationsService,
+  ) {}
 
   @Cron('*/1 * * * *')
   async runExpirySweep(): Promise<void> {
@@ -96,8 +102,9 @@ export class ExpiryService {
                 transferId: ticket.transferId,
                 fromStatus: ticket.transfer.status,
                 toStatus: TransferStatus.AVAILABLE_FOR_PAYOUT,
-                actorId: candidate.issuerOperatorId,
-                reason: `Ticket ${candidate.code} expiré automatiquement — transfert remis disponible`,
+                // Re-Audit N19 : acteur systeme (null) et non l'operateur emetteur
+                actorId: null,
+                reason: `[Système] Ticket ${candidate.code} expiré automatiquement — transfert remis disponible`,
               },
             });
           }
@@ -127,7 +134,7 @@ export class ExpiryService {
         },
         expiresAt: { lt: now },
       },
-      select: { id: true, requesterOperatorId: true },
+      select: { id: true, reference: true, requesterOperatorId: true, targetOperatorId: true },
       take: 50,
     });
 
@@ -181,7 +188,21 @@ export class ExpiryService {
 
           return true;
         });
-        if (processed) count++;
+        if (processed) {
+          count++;
+          // Re-Audit N19 : notifier le demandeur de liquidites de l'expiration automatique
+          if (this.notifications) {
+            void this.notifications.notifyUser({
+              userId: candidate.requesterOperatorId,
+              category: NotificationCategory.LIQUIDITY_REQUEST,
+              severity: NotificationSeverity.WARNING,
+              title: `Demande de liquidités expirée (${candidate.reference})`,
+              message:
+                'Le délai de confirmation a expiré. Les éventuelles réservations ont été automatiquement libérées.',
+              targetUrl: '/operator/cashbox',
+            });
+          }
+        }
       } catch (err) {
         this.logger.warn(
           `Impossible d'expirer la demande de liquidités ${candidate.id}: ${err instanceof Error ? err.message : String(err)}`,

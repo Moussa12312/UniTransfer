@@ -14,6 +14,7 @@ import { ReportingService } from './reporting.service';
 @ApiTags('Tableau de Bord & Rapports')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(UserRole.OWNER, UserRole.OPERATOR)
 @Controller('dashboard')
 export class ReportingController {
   constructor(private readonly service: ReportingService) {}

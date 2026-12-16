@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -64,6 +65,14 @@ export class ConfigGeoService {
     private readonly audit: AuditService,
   ) {}
 
+  private assertBusinessRole(user?: AuthenticatedUser) {
+    if (user && user.role !== UserRole.OWNER && user.role !== UserRole.OPERATOR) {
+      throw new ForbiddenException(
+        'Accès réservé aux rôles métier (Propriétaire / Opérateur)',
+      );
+    }
+  }
+
   // ---------------- DEVISES ----------------
   listCurrencies() {
     return this.prisma.currency.findMany({ orderBy: { code: 'asc' } });
@@ -92,6 +101,7 @@ export class ConfigGeoService {
 
   // ---------------- PAYS ----------------
   async listCountries(activeOnly = false, user?: AuthenticatedUser) {
+    this.assertBusinessRole(user);
     if (user?.role === UserRole.OPERATOR) {
       return this.prisma.country.findMany({
         where: { isActive: true },
@@ -184,6 +194,7 @@ export class ConfigGeoService {
 
   // ---------------- AGENCES ----------------
   listAgencies(countryId?: string, user?: AuthenticatedUser) {
+    this.assertBusinessRole(user);
     // M3 : un operateur ne voit que les agences actives de son pays (champs minimaux)
     if (user?.role === UserRole.OPERATOR) {
       if (!user.countryId) return [];
@@ -242,6 +253,7 @@ export class ConfigGeoService {
     user: AuthenticatedUser,
     filters?: { countryId?: string; currencyCode?: string },
   ) {
+    this.assertBusinessRole(user);
     if (user.role === UserRole.OPERATOR) {
       // L'operateur ne voit que ses moyens autorises et actifs (Section 21.1)
       const assignments = await this.prisma.operatorPaymentMethod.findMany({
@@ -333,6 +345,26 @@ export class ConfigGeoService {
     const before = await this.prisma.paymentMethod.findUnique({ where: { id } });
     if (!before) throw new NotFoundException('Moyen de paiement introuvable');
 
+    // Re-Audit N13 : interdire la desactivation si des caisses ont un solde non nul ou reserve
+    if (dto.isActive === false && before.isActive) {
+      const nonZeroCount = await this.prisma.liquidityAccount.count({
+        where: {
+          paymentMethodId: id,
+          OR: [
+            { calculatedBalanceMinor: { not: 0n } },
+            { reservedBalanceMinor: { not: 0n } },
+          ],
+        },
+      });
+      if (nonZeroCount > 0) {
+        throw new ConflictException({
+          code: 'PAYMENT_METHOD_HAS_NONZERO_BALANCES',
+          message:
+            'Impossible de désactiver ce moyen de paiement tant que des caisses associées ont un solde non nul ou réservé.',
+        });
+      }
+    }
+
     const updated = await this.prisma.paymentMethod.update({
       where: { id },
       data: {
@@ -370,6 +402,7 @@ export class ConfigGeoService {
 
   // ---------------- CORRIDORS, TAUX & FRAIS (Sections 5.3 & 11.5) ----------------
   async listCorridors(user: AuthenticatedUser) {
+    this.assertBusinessRole(user);
     const where =
       user.role === UserRole.OPERATOR && user.countryId
         ? {

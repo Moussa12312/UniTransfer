@@ -3,13 +3,18 @@ import type { NextConfig } from 'next';
 const INTERNAL_API_URL =
   process.env.INTERNAL_API_URL || 'http://127.0.0.1:4000';
 
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+// Re-Audit N14 : durcir CSP en production (suppression de unsafe-eval et restriction connect-src)
 const CSP_HEADER = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+  IS_PROD
+    ? "script-src 'self' 'unsafe-inline'"
+    : "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "font-src 'self' data:",
-  "connect-src 'self' https:",
+  "connect-src 'self'",
   "worker-src 'self'",
   "manifest-src 'self'",
   "object-src 'none'",

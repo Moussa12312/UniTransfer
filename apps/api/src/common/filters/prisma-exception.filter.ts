@@ -48,6 +48,13 @@ export class PrismaExceptionFilter implements ExceptionFilter {
           code: 'INVALID_REFERENCE',
           message: 'Référence liée introuvable ou invalide',
         });
+      case 'P2004':
+        return response.status(HttpStatus.CONFLICT).json({
+          statusCode: HttpStatus.CONFLICT,
+          code: 'CONSTRAINT_VIOLATION',
+          message:
+            'Opération refusée par une règle d’intégrité comptable (solde disponible insuffisant ou contrainte métier).',
+        });
       case 'P2025':
         return response.status(HttpStatus.NOT_FOUND).json({
           statusCode: HttpStatus.NOT_FOUND,

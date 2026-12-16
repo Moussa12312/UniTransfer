@@ -1,6 +1,10 @@
 import { Controller, Get, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { UserRole } from '@prisma/client';
+import {
+  AuthenticatedUser,
+  CurrentUser,
+} from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
@@ -27,5 +31,20 @@ export class AuditController {
       actorId,
       limit: limit ? Number(limit) : undefined,
     });
+  }
+
+  /**
+   * Transparence Owner (Re-Audit N2) : permet a un Proprietaire de consulter
+   * toutes les actions effectuees par un SUPER_ADMIN sur son propre compte.
+   */
+  @Get('superadmin-actions')
+  superAdminActionsOnMe(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('limit') limit?: string,
+  ) {
+    return this.auditService.findSuperAdminActionsForTarget(
+      user.id,
+      limit ? Number(limit) : undefined,
+    );
   }
 }

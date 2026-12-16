@@ -37,10 +37,15 @@ export function AppShell({
   showBackToHome = false,
   children,
 }: AppShellProps) {
-  const { user, loading, isOffline, logout } = useAuth();
+  const { user, loading, isOffline, logout, refreshUser } = useAuth();
   const router = useRouter();
   const pathname = usePathname();
   const [saTab, setSaTab] = useState<string>('owners');
+  const [pwdCurrent, setPwdCurrent] = useState('');
+  const [pwdNext, setPwdNext] = useState('');
+  const [pwdConfirm, setPwdConfirm] = useState('');
+  const [pwdSaving, setPwdSaving] = useState(false);
+  const [pwdError, setPwdError] = useState<string | null>(null);
 
   useEffect(() => {
     if (requiredRole !== 'SUPER_ADMIN' || typeof window === 'undefined') return;
@@ -128,8 +133,120 @@ export function AppShell({
     router.replace('/login');
   };
 
+  const handleForcedPasswordChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwdError(null);
+    if (pwdNext.length < 10) {
+      setPwdError('Le nouveau mot de passe doit contenir au moins 10 caractères.');
+      return;
+    }
+    if (pwdNext !== pwdConfirm) {
+      setPwdError('Les deux nouveaux mots de passe ne correspondent pas.');
+      return;
+    }
+    setPwdSaving(true);
+    try {
+      await apiFetch('/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({
+          currentPassword: pwdCurrent,
+          newPassword: pwdNext,
+        }),
+      });
+      setPwdCurrent('');
+      setPwdNext('');
+      setPwdConfirm('');
+      await refreshUser();
+    } catch (err) {
+      setPwdError(
+        err instanceof Error ? err.message : 'Erreur lors du changement de mot de passe',
+      );
+    } finally {
+      setPwdSaving(false);
+    }
+  };
+
   return (
     <div className="min-h-[100dvh] w-full max-w-full overflow-x-clip flex flex-col bg-[#f3f6fb] pb-20 md:pb-0">
+      {/* Re-Audit N2 / N12 : changement de mot de passe obligatoire apres creation ou reinitialisation par un tiers */}
+      {user.mustChangePassword && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleForcedPasswordChange}
+            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-slate-200"
+          >
+            <div className="flex items-center gap-3">
+              <span className="h-10 w-10 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                <ShieldCheck className="h-5 w-5" />
+              </span>
+              <div>
+                <h2 className="text-base font-extrabold text-[#0a2558]">
+                  Changement de mot de passe obligatoire
+                </h2>
+                <p className="text-xs text-slate-600">
+                  Votre mot de passe initial ou réinitialisé doit être remplacé par un mot de passe personnel avant de continuer.
+                </p>
+              </div>
+            </div>
+
+            {pwdError && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
+                {pwdError}
+              </div>
+            )}
+
+            <div className="space-y-2.5">
+              <input
+                type="password"
+                required
+                placeholder="Mot de passe actuel (temporaire) *"
+                value={pwdCurrent}
+                onChange={(e) => setPwdCurrent(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm"
+              />
+              <input
+                type="password"
+                required
+                minLength={10}
+                placeholder="Nouveau mot de passe personnel (10 car. min.) *"
+                value={pwdNext}
+                onChange={(e) => setPwdNext(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm"
+              />
+              <input
+                type="password"
+                required
+                minLength={10}
+                placeholder="Confirmer le nouveau mot de passe *"
+                value={pwdConfirm}
+                onChange={(e) => setPwdConfirm(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm"
+              />
+            </div>
+
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="px-4 py-2.5 rounded-xl border border-slate-300 text-xs font-bold text-slate-600 cursor-pointer"
+              >
+                Déconnexion
+              </button>
+              <button
+                type="submit"
+                disabled={pwdSaving}
+                className="flex-1 py-2.5 rounded-xl bg-[#0a2558] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                {pwdSaving ? 'Mise à jour...' : 'Définir mon mot de passe'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
       {/* En-tete compact bleu marine avec safe-area iOS (Sans barre laterale — Decision UX v2.0) */}
       <header className="sticky top-0 z-40 bg-[#0a2558] text-white shadow-md w-full safe-top">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-3">

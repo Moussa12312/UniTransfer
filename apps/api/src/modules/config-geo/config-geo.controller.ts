@@ -31,6 +31,7 @@ import { ConfigGeoService } from './config-geo.service';
 @ApiTags('Configuration Dynamique')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(UserRole.OWNER, UserRole.OPERATOR)
 @Controller('config')
 export class ConfigGeoController {
   constructor(private readonly service: ConfigGeoService) {}

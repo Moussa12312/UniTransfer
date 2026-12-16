@@ -5,12 +5,28 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 export interface WhatsAppMessageInput {
   recipientPhone: string;
   templateCode: string;
+  /** Reference metier (stockee de maniere anonymisee dans le journal — Re-Audit N11) */
+  reference?: string;
   /** Nom du template Meta approuve (utilise si Meta + WHATSAPP_USE_TEMPLATES=true) */
   metaTemplateName?: string;
   /** Parametres ordonnes du corps du template Meta */
   templateParams?: string[];
-  /** Message texte complet (utilise par Green-API, Meta mode texte, et resume logs) */
+  /** Message texte complet (utilise par Green-API, Meta mode texte) */
   textBody: string;
+}
+
+/**
+ * Nettoie un champ texte saisi par un operateur avant interpolation WhatsApp (Re-Audit N11).
+ * Supprime les URLs, retours a la ligne et caracteres de controle pour empecher tout phishing/spam.
+ */
+export function sanitizeWhatsAppField(raw: string, maxLen = 60): string {
+  return String(raw ?? '')
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/\bwww\.\S+/gi, '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, maxLen);
 }
 
 export type ActiveWhatsAppProvider = 'meta' | 'greenapi' | 'none';
@@ -137,6 +153,10 @@ export class WhatsAppCloudService {
     providerRef?: string | null;
     error?: string | null;
   }> {
+    const anonymizedSummary = input.reference
+      ? `${input.templateCode} | ref=${input.reference}`
+      : `${input.templateCode}`;
+
     const normalizedPhone = normalizeWhatsAppPhone(input.recipientPhone);
     if (!normalizedPhone) {
       const error =
@@ -146,7 +166,7 @@ export class WhatsAppCloudService {
           channel: NotificationChannel.WHATSAPP,
           recipient: 'INVALID_PHONE',
           templateCode: input.templateCode,
-          payloadSummary: input.textBody.slice(0, 240),
+          payloadSummary: anonymizedSummary,
           status: DeliveryStatus.FAILED,
           errorMessage: error,
           attempts: 1,
@@ -166,7 +186,7 @@ export class WhatsAppCloudService {
           channel: NotificationChannel.WHATSAPP,
           recipient: maskedRecipient,
           templateCode: input.templateCode,
-          payloadSummary: input.textBody.slice(0, 240),
+          payloadSummary: anonymizedSummary,
           status: DeliveryStatus.SKIPPED,
           errorMessage: error,
           attempts: 0,
@@ -180,7 +200,7 @@ export class WhatsAppCloudService {
         channel: NotificationChannel.WHATSAPP,
         recipient: maskedRecipient,
         templateCode: input.templateCode,
-        payloadSummary: input.textBody.slice(0, 240),
+        payloadSummary: anonymizedSummary,
         status: DeliveryStatus.PENDING,
         attempts: 1,
       },
@@ -335,12 +355,16 @@ export class WhatsAppCloudService {
     netPayoutFormatted: string;
     isImmediatelyAvailable: boolean;
   }): void {
+    const safeSender = sanitizeWhatsAppField(params.senderName) || 'Client';
+    const safeBenef = sanitizeWhatsAppField(params.beneficiaryName) || 'Bénéficiaire';
+    const safeRef = sanitizeWhatsAppField(params.reference, 32);
+
     const senderBody = [
       `UniTransfer — Transfert enregistré`,
-      `Bonjour ${params.senderName},`,
+      `Bonjour ${safeSender},`,
       `Votre transfert a bien été enregistré.`,
-      `• Référence : ${params.reference}`,
-      `• Bénéficiaire : ${params.beneficiaryName}`,
+      `• Référence : ${safeRef}`,
+      `• Bénéficiaire : ${safeBenef}`,
       `• Total payé : ${params.totalPaidFormatted}`,
       `• Net à recevoir : ${params.netPayoutFormatted}`,
       `Merci de votre confiance.`,
@@ -348,9 +372,9 @@ export class WhatsAppCloudService {
 
     const beneficiaryBody = [
       `UniTransfer — Vous avez reçu un transfert`,
-      `Bonjour ${params.beneficiaryName},`,
-      `${params.senderName} vous a envoyé un transfert via UniTransfer.`,
-      `• Référence : ${params.reference}`,
+      `Bonjour ${safeBenef},`,
+      `${safeSender} vous a envoyé un transfert via UniTransfer.`,
+      `• Référence : ${safeRef}`,
       `• Montant net à recevoir : ${params.netPayoutFormatted}`,
       params.isImmediatelyAvailable
         ? `• Statut : Disponible immédiatement pour retrait (munissez-vous de votre pièce d'identité et de la référence).`
@@ -362,11 +386,12 @@ export class WhatsAppCloudService {
         this.sendMessage({
           recipientPhone: params.senderPhone,
           templateCode: 'TRANSFER_CREATED_SENDER',
+          reference: safeRef,
           metaTemplateName: 'unitransfer_transfer_created_sender',
           templateParams: [
-            params.senderName,
-            params.reference,
-            params.beneficiaryName,
+            safeSender,
+            safeRef,
+            safeBenef,
             params.totalPaidFormatted,
             params.netPayoutFormatted,
           ],
@@ -375,11 +400,12 @@ export class WhatsAppCloudService {
         this.sendMessage({
           recipientPhone: params.beneficiaryPhone,
           templateCode: 'TRANSFER_CREATED_BENEFICIARY',
+          reference: safeRef,
           metaTemplateName: 'unitransfer_transfer_created_beneficiary',
           templateParams: [
-            params.beneficiaryName,
-            params.senderName,
-            params.reference,
+            safeBenef,
+            safeSender,
+            safeRef,
             params.netPayoutFormatted,
           ],
           textBody: beneficiaryBody,
@@ -398,22 +424,28 @@ export class WhatsAppCloudService {
     paidFormatted: string;
     paymentMethodName: string;
   }): void {
+    const safeSender = sanitizeWhatsAppField(params.senderName) || 'Client';
+    const safeBenef = sanitizeWhatsAppField(params.beneficiaryName) || 'Bénéficiaire';
+    const safeRef = sanitizeWhatsAppField(params.reference, 32);
+    const safePayoutRef = sanitizeWhatsAppField(params.payoutReference, 32);
+    const safeMethod = sanitizeWhatsAppField(params.paymentMethodName, 40);
+
     const beneficiaryBody = [
       `UniTransfer — Paiement confirmé`,
-      `Bonjour ${params.beneficiaryName},`,
+      `Bonjour ${safeBenef},`,
       `Votre retrait a été confirmé.`,
-      `• Référence transfert : ${params.reference}`,
-      `• Référence paiement : ${params.payoutReference}`,
-      `• Montant remis : ${params.paidFormatted} (${params.paymentMethodName})`,
+      `• Référence transfert : ${safeRef}`,
+      `• Référence paiement : ${safePayoutRef}`,
+      `• Montant remis : ${params.paidFormatted} (${safeMethod})`,
       `Merci d'avoir utilisé UniTransfer.`,
     ].join('\n');
 
     const senderBody = [
       `UniTransfer — Transfert retiré`,
-      `Bonjour ${params.senderName},`,
-      `Votre transfert ${params.reference} a bien été remis à ${params.beneficiaryName}.`,
-      `• Montant payé : ${params.paidFormatted} (${params.paymentMethodName})`,
-      `• Référence paiement : ${params.payoutReference}`,
+      `Bonjour ${safeSender},`,
+      `Votre transfert ${safeRef} a bien été remis à ${safeBenef}.`,
+      `• Montant payé : ${params.paidFormatted} (${safeMethod})`,
+      `• Référence paiement : ${safePayoutRef}`,
     ].join('\n');
 
     setTimeout(() => {
@@ -421,23 +453,25 @@ export class WhatsAppCloudService {
         this.sendMessage({
           recipientPhone: params.beneficiaryPhone,
           templateCode: 'TRANSFER_PAID_BENEFICIARY',
+          reference: safeRef,
           metaTemplateName: 'unitransfer_transfer_paid_beneficiary',
           templateParams: [
-            params.beneficiaryName,
-            params.reference,
+            safeBenef,
+            safeRef,
             params.paidFormatted,
-            params.paymentMethodName,
+            safeMethod,
           ],
           textBody: beneficiaryBody,
         }),
         this.sendMessage({
           recipientPhone: params.senderPhone,
           templateCode: 'TRANSFER_PAID_SENDER',
+          reference: safeRef,
           metaTemplateName: 'unitransfer_transfer_paid_sender',
           templateParams: [
-            params.senderName,
-            params.reference,
-            params.beneficiaryName,
+            safeSender,
+            safeRef,
+            safeBenef,
             params.paidFormatted,
           ],
           textBody: senderBody,

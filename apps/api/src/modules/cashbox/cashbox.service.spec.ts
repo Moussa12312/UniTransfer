@@ -1,5 +1,5 @@
-import { BadRequestException } from '@nestjs/common';
-import { DepositRequestStatus, UserRole } from '@prisma/client';
+import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
+import { DeclarationStatus, DepositRequestStatus, UserRole } from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
 import { CashboxService } from './cashbox.service';
 
@@ -133,5 +133,79 @@ describe('CashboxService — Non-régression C4 (sorties strictes & dépôts à 
       where: { id: '10000000-0000-4000-8000-000000000001' },
       data: { calculatedBalanceMinor: { increment: 100_000n } },
     });
+  });
+
+  it('N1: un SUPER_ADMIN est rejeté (403) sur recordDeposit et listAccounts', async () => {
+    const superAdmin = {
+      ...opActor,
+      id: 'sa-1',
+      role: UserRole.SUPER_ADMIN,
+      countryId: null,
+      agencyId: null,
+    };
+    const service = new CashboxService(
+      {} as never,
+      { log: vi.fn() } as never,
+      {} as never,
+    );
+
+    await expect(service.listAccounts(superAdmin)).rejects.toThrow(ForbiddenException);
+    await expect(
+      service.recordDeposit(
+        {
+          liquidityAccountId: '10000000-0000-4000-8000-000000000001',
+          amountMinor: '50000',
+          source: 'Tentative SuperAdmin',
+        },
+        superAdmin,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+  });
+
+  it('N4: reviewDeclaration refuse en 409 si le solde de la caisse a changé depuis la déclaration', async () => {
+    const updateAcc = vi.fn();
+    const txMock = {
+      $queryRaw: vi.fn().mockResolvedValue([{ id: 'decl-1' }]),
+      balanceDeclaration: {
+        findUniqueOrThrow: vi.fn().mockResolvedValue({
+          id: 'decl-1',
+          liquidityAccountId: 'acc-1',
+          status: DeclarationStatus.DISCREPANCY_FLAGGED,
+          calculatedMinor: 1_000_000n,
+          declaredMinor: 950_000n,
+          discrepancyMinor: -50_000n,
+        }),
+      },
+      liquidityAccount: {
+        findUniqueOrThrow: vi.fn().mockResolvedValue({
+          id: 'acc-1',
+          calculatedBalanceMinor: 1_200_000n, // Solde modifie entre-temps !
+          reservedBalanceMinor: 0n,
+        }),
+        update: updateAcc,
+      },
+    };
+
+    const ownerActor = {
+      ...opActor,
+      id: 'owner-1',
+      role: UserRole.OWNER,
+      countryId: null,
+      agencyId: null,
+    };
+    const service = new CashboxService(
+      { $transaction: vi.fn((cb: (tx: unknown) => Promise<unknown>) => cb(txMock)) } as never,
+      { log: vi.fn() } as never,
+      {} as never,
+    );
+
+    await expect(
+      service.reviewDeclaration(
+        'decl-1',
+        { decision: 'APPLY_ADJUSTMENT', note: 'Ajustement écart constaté' },
+        ownerActor,
+      ),
+    ).rejects.toThrow(ConflictException);
+    expect(updateAcc).not.toHaveBeenCalled();
   });
 });

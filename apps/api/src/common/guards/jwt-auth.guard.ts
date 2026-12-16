@@ -36,6 +36,7 @@ export class JwtAuthGuard implements CanActivate {
     try {
       payload = await this.jwtService.verifyAsync<JwtPayload>(token, {
         secret: this.config.get<string>('JWT_ACCESS_SECRET'),
+        algorithms: ['HS256'],
       });
     } catch {
       throw new UnauthorizedException('Jeton invalide ou expiré');

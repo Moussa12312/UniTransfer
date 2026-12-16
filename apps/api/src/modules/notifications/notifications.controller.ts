@@ -11,6 +11,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { NotificationCategory, UserRole } from '@prisma/client';
 import { Request } from 'express';
 import {
@@ -26,6 +27,7 @@ import { WhatsAppCloudService } from './whatsapp-cloud.service';
 @ApiTags('Notifications, Web Push & WhatsApp')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(UserRole.OWNER, UserRole.OPERATOR)
 @Controller('notifications')
 export class NotificationsController {
   constructor(
@@ -106,6 +108,7 @@ export class NotificationsController {
   }
 
   @Roles(UserRole.OWNER, UserRole.SUPER_ADMIN)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @Post('whatsapp/test')
   whatsappTest(@Body('phone') phone: string) {
     return this.whatsapp.sendTestMessage(phone);

@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -42,6 +43,23 @@ const changePasswordSchema = z.object({
     .min(10, 'Le nouveau mot de passe doit contenir au moins 10 caractères')
     .max(128),
 });
+
+const mfaEnableSchema = z.object({
+  code: z
+    .string()
+    .trim()
+    .regex(/^\d{6}$/, 'Code MFA à 6 chiffres requis'),
+});
+
+const mfaDisableSchema = z.object({
+  password: z.string().min(1, 'Mot de passe requis').max(128),
+  code: z
+    .string()
+    .trim()
+    .regex(/^\d{6}$/, 'Code MFA à 6 chiffres requis'),
+});
+
+const REFRESH_GRACE_WINDOW_MS = 30_000;
 
 function hashToken(raw: string): string {
   return createHash('sha256').update(raw).digest('hex');
@@ -127,7 +145,7 @@ export class AuthService {
       throw new UnauthorizedException('Identifiants invalides');
     }
 
-    // Verification MFA TOTP si activee sur le compte (H4)
+    // Verification MFA TOTP si activee sur le compte (H4 + Re-Audit N5)
     if (user.mfaEnabled && user.mfaSecretEncrypted) {
       if (!mfaCode) {
         throw new UnauthorizedException({
@@ -137,6 +155,36 @@ export class AuthService {
       }
       const secret = decryptAesGcm(user.mfaSecretEncrypted);
       if (!verifyTotpCode(secret, mfaCode)) {
+        // Re-Audit N5 : compter les echecs MFA dans le verrou progressif anti-force-brute
+        const updatedMfaFail = expiredLockReset
+          ? await this.prisma.user.update({
+              where: { id: user.id },
+              data: { failedLoginAttempts: 1, lockedUntil: null },
+              select: { failedLoginAttempts: true },
+            })
+          : await this.prisma.user.update({
+              where: { id: user.id },
+              data: { failedLoginAttempts: { increment: 1 } },
+              select: { failedLoginAttempts: true },
+            });
+
+        if (updatedMfaFail.failedLoginAttempts >= MAX_FAILED_ATTEMPTS) {
+          await this.prisma.user.update({
+            where: { id: user.id },
+            data: { lockedUntil: new Date(Date.now() + LOCK_MINUTES * 60_000) },
+          });
+        }
+
+        await this.prisma.securityEvent.create({
+          data: {
+            userId: user.id,
+            eventType: 'LOGIN_FAILED_BAD_MFA',
+            ipAddress: meta.ipAddress,
+            userAgent: meta.userAgent,
+            details: { attempts: updatedMfaFail.failedLoginAttempts },
+          },
+        });
+
         throw new UnauthorizedException({
           code: 'MFA_INVALID',
           message: 'Code MFA invalide ou expiré',
@@ -197,23 +245,38 @@ export class AuthService {
     }
 
     const tokenHash = hashToken(rawRefreshToken);
-    const session = await this.prisma.userSession.findUnique({
-      where: { refreshTokenHash: tokenHash },
-      include: {
-        user: {
-          include: {
-            country: true,
-            agency: true,
-            operatorPaymentMethods: {
-              where: { isActive: true },
-              include: { paymentMethod: true },
-            },
+    const userInclude = {
+      user: {
+        include: {
+          country: true,
+          agency: true,
+          operatorPaymentMethods: {
+            where: { isActive: true },
+            include: { paymentMethod: true },
           },
         },
       },
+    } as const;
+
+    let session = await this.prisma.userSession.findUnique({
+      where: { refreshTokenHash: tokenHash },
+      include: userInclude,
     });
 
     const now = new Date();
+    let matchedPreviousToken = false;
+
+    // Re-Audit N6 : gestion de la fenetre de grace 30s (onglets concurrents) et detection de reutilisation volee
+    if (!session && typeof this.prisma.userSession.findFirst === 'function') {
+      session = await this.prisma.userSession.findFirst({
+        where: { previousRefreshTokenHash: tokenHash },
+        include: userInclude,
+      });
+      if (session) {
+        matchedPreviousToken = true;
+      }
+    }
+
     const absoluteDeadline = session
       ? new Date(session.createdAt.getTime() + MAX_ABSOLUTE_SESSION_DAYS * 86_400_000)
       : null;
@@ -229,7 +292,47 @@ export class AuthService {
       throw new UnauthorizedException('Session expirée ou invalide');
     }
 
+    if (matchedPreviousToken) {
+      const withinGrace = Boolean(
+        session.previousTokenGraceUntil && session.previousTokenGraceUntil > now,
+      );
+      if (!withinGrace) {
+        // Reutilisation d'un ancien refresh token hors grace -> compromission potentielle -> revocation totale
+        await this.prisma.userSession.update({
+          where: { id: session.id },
+          data: { revokedAt: now },
+        });
+        await this.prisma.securityEvent.create({
+          data: {
+            userId: session.user.id,
+            eventType: 'REFRESH_TOKEN_REUSE_DETECTED',
+            ipAddress: meta.ipAddress,
+            userAgent: meta.userAgent,
+            details: { sessionId: session.id },
+          },
+        });
+        throw new UnauthorizedException(
+          'Session révoquée : réutilisation suspecte du jeton de rafraîchissement détectée',
+        );
+      }
+
+      // Dans la fenetre de grace de 30s (rafraichissement simultane de deux onglets) :
+      // emettre un nouveau jeton d'acces sans casser la rotation deja effectuee par le premier onglet
+      const accessToken = await this.signAccessToken(
+        session.user.id,
+        session.id,
+        session.user.role,
+      );
+      return {
+        accessToken,
+        refreshToken: rawRefreshToken,
+        sessionId: session.id,
+        user: this.formatSafeUser(session.user),
+      };
+    }
+
     const nextRefresh = randomBytes(48).toString('hex');
+    const nextHash = hashToken(nextRefresh);
     const refreshDays = Number(this.config.get('JWT_REFRESH_TTL_DAYS') || 7);
     const nextExpiry = new Date(
       Math.min(
@@ -237,16 +340,51 @@ export class AuthService {
         absoluteDeadline!.getTime(),
       ),
     );
+    const graceUntil = new Date(now.getTime() + REFRESH_GRACE_WINDOW_MS);
 
-    await this.prisma.userSession.update({
-      where: { id: session.id },
-      data: {
-        refreshTokenHash: hashToken(nextRefresh),
-        lastActivityAt: now,
-        ipAddress: meta.ipAddress ?? session.ipAddress,
-        expiresAt: nextExpiry,
-      },
-    });
+    if (typeof this.prisma.userSession.updateMany === 'function') {
+      const rotated = await this.prisma.userSession.updateMany({
+        where: {
+          id: session.id,
+          refreshTokenHash: tokenHash,
+          revokedAt: null,
+        },
+        data: {
+          previousRefreshTokenHash: tokenHash,
+          previousTokenGraceUntil: graceUntil,
+          refreshTokenHash: nextHash,
+          lastActivityAt: now,
+          ipAddress: meta.ipAddress ?? session.ipAddress,
+          expiresAt: nextExpiry,
+        },
+      });
+      if (rotated.count === 0) {
+        // Course concurrente gagnée par un autre onglet : émettre un accessToken sans révoquer
+        const accessToken = await this.signAccessToken(
+          session.user.id,
+          session.id,
+          session.user.role,
+        );
+        return {
+          accessToken,
+          refreshToken: rawRefreshToken,
+          sessionId: session.id,
+          user: this.formatSafeUser(session.user),
+        };
+      }
+    } else {
+      await this.prisma.userSession.update({
+        where: { id: session.id },
+        data: {
+          previousRefreshTokenHash: tokenHash,
+          previousTokenGraceUntil: graceUntil,
+          refreshTokenHash: nextHash,
+          lastActivityAt: now,
+          ipAddress: meta.ipAddress ?? session.ipAddress,
+          expiresAt: nextExpiry,
+        },
+      });
+    }
 
     const accessToken = await this.signAccessToken(
       session.user.id,
@@ -262,9 +400,15 @@ export class AuthService {
     };
   }
 
-  // ---------------- MFA TOTP (H4) ----------------
+  // ---------------- MFA TOTP (H4 + Re-Audit N5) ----------------
   async setupMfa(userId: string) {
     const user = await this.prisma.user.findUniqueOrThrow({ where: { id: userId } });
+    // Re-Audit N5 : interdire l'ecrasement silencieux du secret si la MFA est deja active
+    if (user.mfaEnabled) {
+      throw new ConflictException(
+        'La MFA est déjà activée sur ce compte. Désactivez-la d’abord avec votre mot de passe et votre code MFA actuel.',
+      );
+    }
     const secret = generateTotpSecret();
     const encrypted = encryptAesGcm(secret);
     await this.prisma.user.update({
@@ -276,7 +420,8 @@ export class AuthService {
     return { secret, otpauthUri, qrDataUrl };
   }
 
-  async enableMfa(userId: string, code: string) {
+  async enableMfa(userId: string, codeInput: string) {
+    const { code } = validateWithZod(mfaEnableSchema, { code: codeInput });
     const user = await this.prisma.user.findUniqueOrThrow({ where: { id: userId } });
     if (!user.mfaSecretEncrypted) {
       throw new BadRequestException('Initialisez d’abord la configuration MFA');
@@ -299,9 +444,13 @@ export class AuthService {
     return { mfaEnabled: true };
   }
 
-  async disableMfa(userId: string, password: string, code: string) {
+  async disableMfa(userId: string, passwordInput: string, codeInput: string) {
+    const { password, code } = validateWithZod(mfaDisableSchema, {
+      password: passwordInput,
+      code: codeInput,
+    });
     const user = await this.prisma.user.findUniqueOrThrow({ where: { id: userId } });
-    const okPwd = await argon2.verify(user.passwordHash, String(password ?? ''));
+    const okPwd = await argon2.verify(user.passwordHash, password);
     if (!okPwd) throw new BadRequestException('Mot de passe invalide');
     if (user.mfaSecretEncrypted) {
       const secret = decryptAesGcm(user.mfaSecretEncrypted);
@@ -402,7 +551,7 @@ export class AuthService {
     await this.prisma.$transaction([
       this.prisma.user.update({
         where: { id: userId },
-        data: { passwordHash: newHash },
+        data: { passwordHash: newHash, mustChangePassword: false },
       }),
       this.prisma.userSession.updateMany({
         where: { userId, id: { not: currentSessionId }, revokedAt: null },
@@ -479,6 +628,7 @@ export class AuthService {
       {
         secret: this.config.get<string>('JWT_ACCESS_SECRET'),
         expiresIn: ttl,
+        algorithm: 'HS256',
       },
     );
   }

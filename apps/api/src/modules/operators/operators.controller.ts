@@ -26,6 +26,7 @@ import { OperatorsService } from './operators.service';
 @ApiTags('Opérateurs & Activités')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(UserRole.OWNER, UserRole.OPERATOR)
 @Controller('operators')
 export class OperatorsController {
   constructor(private readonly service: OperatorsService) {}
@@ -80,6 +81,16 @@ export class OperatorsController {
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.service.unlockOperator(id, body, user);
+  }
+
+  @Roles(UserRole.OWNER)
+  @Post(':id/reset-mfa')
+  resetMfa(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: unknown,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.service.resetOperatorMfa(id, body, user);
   }
 
   @Roles(UserRole.OWNER)

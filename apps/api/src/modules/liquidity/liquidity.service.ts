@@ -77,6 +77,12 @@ export class LiquidityService {
   }
 
   async listRequests(user: AuthenticatedUser) {
+    if (user.role !== UserRole.OWNER && user.role !== UserRole.OPERATOR) {
+      throw new ForbiddenException(
+        'Accès réservé aux rôles métier (Propriétaire / Opérateur)',
+      );
+    }
+
     const where =
       user.role === UserRole.OPERATOR
         ? {
@@ -187,6 +193,61 @@ export class LiquidityService {
       throw new BadRequestException(
         `Le montant demandé dépasse le plafond autorisé par transfert (${maxFmt})`,
       );
+    }
+
+    // Re-Audit N20 : appliquer maxLiquidityTransfersPerDay et maxLiquidityBalanceMinor
+    if (
+      limit?.maxLiquidityTransfersPerDay &&
+      typeof this.prisma.liquidityRequest.count === 'function'
+    ) {
+      const startOfDay = new Date();
+      startOfDay.setUTCHours(0, 0, 0, 0);
+      const todayCount = await this.prisma.liquidityRequest.count({
+        where: {
+          requesterOperatorId: actor.id,
+          createdAt: { gte: startOfDay },
+          status: {
+            notIn: [
+              LiquidityRequestStatus.REJECTED,
+              LiquidityRequestStatus.CANCELLED,
+              LiquidityRequestStatus.EXPIRED,
+            ],
+          },
+        },
+      });
+      if (todayCount >= limit.maxLiquidityTransfersPerDay) {
+        throw new BadRequestException(
+          `Plafond journalier atteint : maximum ${limit.maxLiquidityTransfersPerDay} demande(s) de liquidités par jour`,
+        );
+      }
+    }
+
+    if (
+      limit?.maxLiquidityBalanceMinor &&
+      typeof this.prisma.liquidityAccount?.findUnique === 'function'
+    ) {
+      const requesterAcc = await this.prisma.liquidityAccount.findUnique({
+        where: {
+          countryId_agencyId_operatorId_currencyCode_paymentMethodId: {
+            countryId: actor.countryId,
+            agencyId: actor.agencyId,
+            operatorId: actor.id,
+            currencyCode: pm.currencyCode,
+            paymentMethodId: pm.id,
+          },
+        },
+      });
+      const currentBal = requesterAcc?.calculatedBalanceMinor ?? 0n;
+      if (currentBal + requestedAmountMinor > limit.maxLiquidityBalanceMinor) {
+        const maxBalFmt = formatMoneyDisplay(
+          limit.maxLiquidityBalanceMinor,
+          pm.currency.decimals,
+          pm.currency.symbol,
+        );
+        throw new BadRequestException(
+          `Cette demande ferait dépasser votre plafond de solde de caisse autorisé (${maxBalFmt})`,
+        );
+      }
     }
 
     const delayMinutes = limit?.confirmationDelayMinutes ?? 120;

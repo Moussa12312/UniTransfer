@@ -1,4 +1,3 @@
-import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { AccountStatus, PrismaClient, UserRole } from '@prisma/client';
@@ -19,54 +18,38 @@ if (!process.env.DATABASE_URL) {
 
 const prisma = new PrismaClient();
 
-function generateStrongPassword(): string {
-  const raw = randomBytes(15).toString('base64url');
-  return `UT@${raw}!9`;
-}
-
 async function main() {
-  const ifMissingOnly = process.argv.includes('--if-missing');
-  if (ifMissingOnly) {
-    const existingSuperAdmin = await prisma.user.findFirst({
-      where: { role: UserRole.SUPER_ADMIN },
-      select: { id: true, email: true },
-    });
-    if (existingSuperAdmin) {
-      console.log(`SUPERADMIN_ALREADY_EXISTS (${existingSuperAdmin.email})`);
-      return;
-    }
-  }
+  const email = (process.env.SUPERADMIN_EMAIL || '').trim().toLowerCase();
+  const firstName = (process.env.SUPERADMIN_FIRST_NAME || '').trim();
+  const lastName = (process.env.SUPERADMIN_LAST_NAME || '').trim();
+  const phone = (process.env.SUPERADMIN_PHONE || '').trim();
+  const password = (process.env.SUPERADMIN_PASSWORD || '').trim();
 
-  const email = (
-    process.env.SUPERADMIN_EMAIL || 'chakirunisphereai@gmail.com'
-  )
-    .trim()
-    .toLowerCase();
-  const firstName = (process.env.SUPERADMIN_FIRST_NAME || 'Moussa').trim();
-  const lastName = (process.env.SUPERADMIN_LAST_NAME || 'Coulibaly').trim();
-  const phone = (process.env.SUPERADMIN_PHONE || '+22370000000').trim();
-  const providedPassword = process.env.SUPERADMIN_PASSWORD?.trim();
-  const password = providedPassword || generateStrongPassword();
+  // Re-Audit N15 : aucune valeur personnelle en dur, variables obligatoires, pas d'ecrasement silencieux
+  if (!email || !firstName || !lastName || !phone || !password) {
+    throw new Error(
+      'Variables obligatoires manquantes : SUPERADMIN_EMAIL, SUPERADMIN_PASSWORD, SUPERADMIN_FIRST_NAME, SUPERADMIN_LAST_NAME, SUPERADMIN_PHONE',
+    );
+  }
 
   if (password.length < 12) {
     throw new Error('SUPERADMIN_PASSWORD doit contenir au moins 12 caractères');
   }
 
+  const existingByEmail = await prisma.user.findUnique({
+    where: { email },
+    select: { id: true, role: true },
+  });
+  if (existingByEmail) {
+    throw new Error(
+      `Un compte existe déjà pour ${email} (rôle=${existingByEmail.role}). Opération annulée pour éviter tout écrasement.`,
+    );
+  }
+
   const passwordHash = await argon2.hash(password, { type: argon2.argon2id });
 
-  const user = await prisma.user.upsert({
-    where: { email },
-    update: {
-      passwordHash,
-      firstName,
-      lastName,
-      phone,
-      role: UserRole.SUPER_ADMIN,
-      status: AccountStatus.ACTIVE,
-      failedLoginAttempts: 0,
-      lockedUntil: null,
-    },
-    create: {
+  const user = await prisma.user.create({
+    data: {
       email,
       passwordHash,
       firstName,
@@ -74,6 +57,7 @@ async function main() {
       phone,
       role: UserRole.SUPER_ADMIN,
       status: AccountStatus.ACTIVE,
+      mustChangePassword: false,
     },
   });
 
@@ -85,15 +69,12 @@ async function main() {
       entityType: 'User',
       entityId: user.id,
       afterJson: { email: user.email, role: user.role, status: user.status },
-      reason: 'Création / mise à jour du compte Super Admin via CLI',
+      reason: 'Création initiale du compte Super Admin via CLI',
     },
   });
 
-  console.log('SUPERADMIN_READY');
+  console.log('SUPERADMIN_CREATED');
   console.log(`EMAIL=${user.email}`);
-  if (!ifMissingOnly) {
-    console.log(`PASSWORD=${password}`);
-  }
   console.log(`ROLE=${user.role}`);
 }
 

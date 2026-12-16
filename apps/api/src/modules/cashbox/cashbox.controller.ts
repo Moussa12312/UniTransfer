@@ -27,6 +27,7 @@ import { CashboxService } from './cashbox.service';
 @ApiTags('Ma Caisse & Liquidités')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(UserRole.OWNER, UserRole.OPERATOR)
 @Controller('cashbox')
 export class CashboxController {
   constructor(private readonly service: CashboxService) {}

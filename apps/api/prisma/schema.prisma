@@ -185,6 +185,7 @@ model User {
   agencyId               String?
   mfaEnabled             Boolean       @default(false)
   mfaSecretEncrypted     String?
+  mustChangePassword     Boolean       @default(false)
   liquidityBlocked       Boolean       @default(false)
   liquidityBlockReason   String?
   liquidityBlockedAt     DateTime?
@@ -239,21 +240,24 @@ model UserPermissionOverride {
 }
 
 model UserSession {
-  id               String    @id @default(uuid())
-  userId           String
-  refreshTokenHash String    @unique
-  ipAddress        String?
-  userAgent        String?
-  deviceLabel      String?
-  lastActivityAt   DateTime  @default(now())
-  expiresAt        DateTime
-  revokedAt        DateTime?
-  createdAt        DateTime  @default(now())
+  id                       String    @id @default(uuid())
+  userId                   String
+  refreshTokenHash         String    @unique
+  previousRefreshTokenHash String?
+  previousTokenGraceUntil  DateTime?
+  ipAddress                String?
+  userAgent                String?
+  deviceLabel              String?
+  lastActivityAt           DateTime  @default(now())
+  expiresAt                DateTime
+  revokedAt                DateTime?
+  createdAt                DateTime  @default(now())
 
-  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user                     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, revokedAt])
   @@index([expiresAt])
+  @@index([previousRefreshTokenHash])
 }
 
 model SecurityEvent {

@@ -69,4 +69,22 @@ export class AuditService {
       take,
     });
   }
+
+  async findSuperAdminActionsForTarget(targetUserId: string, limit?: number) {
+    const take = Math.min(Math.max(limit ?? 50, 1), 200);
+    return this.prisma.auditLog.findMany({
+      where: {
+        actorRole: 'SUPER_ADMIN',
+        entityType: 'User',
+        entityId: targetUserId,
+      },
+      include: {
+        actor: {
+          select: { id: true, firstName: true, lastName: true, email: true, role: true },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+      take,
+    });
+  }
 }

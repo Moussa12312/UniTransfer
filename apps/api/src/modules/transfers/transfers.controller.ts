@@ -27,6 +27,7 @@ import { TransfersService } from './transfers.service';
 @ApiTags('Transferts, Tickets & Paiements')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard, RolesGuard)
+@Roles(UserRole.OWNER, UserRole.OPERATOR)
 @Controller('transfers')
 export class TransfersController {
   constructor(private readonly service: TransfersService) {}

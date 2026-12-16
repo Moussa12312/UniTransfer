@@ -13,6 +13,7 @@ export interface AuthUser {
   phone?: string | null;
   role: 'SUPER_ADMIN' | 'OWNER' | 'OPERATOR';
   mfaEnabled?: boolean;
+  mustChangePassword?: boolean;
   operatorCode?: string | null;
   country?: { id: string; code: string; name: string; dialCode: string } | null;
   agency?: { id: string; code: string; name: string; city: string } | null;
