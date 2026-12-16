@@ -72,8 +72,9 @@ export class AuthController {
     @CurrentUser() user: AuthenticatedUser,
     @Res({ passthrough: true }) res: Response,
   ) {
-    res.clearCookie('ut_access_token');
-    res.clearCookie('ut_refresh_token');
+    const cookieOpts = this.getCookieBaseOptions();
+    res.clearCookie('ut_access_token', { ...cookieOpts, sameSite: 'lax' });
+    res.clearCookie('ut_refresh_token', { ...cookieOpts, sameSite: 'strict' });
     return this.authService.logout(user.id, user.sessionId);
   }
 
@@ -155,22 +156,31 @@ export class AuthController {
     return this.authService.revokeOtherSessions(user.id, user.sessionId);
   }
 
+  private getCookieBaseOptions() {
+    const isSecure =
+      process.env.COOKIE_SECURE !== undefined
+        ? process.env.COOKIE_SECURE === 'true'
+        : process.env.NODE_ENV === 'production';
+    return {
+      httpOnly: true,
+      secure: isSecure,
+    };
+  }
+
   private setAuthCookies(
     res: Response,
     accessToken: string,
     refreshToken: string,
   ) {
-    const isProd = process.env.NODE_ENV === 'production';
+    const base = this.getCookieBaseOptions();
     const refreshDays = Number(process.env.JWT_REFRESH_TTL_DAYS || 7);
     res.cookie('ut_access_token', accessToken, {
-      httpOnly: true,
-      secure: isProd,
+      ...base,
       sameSite: 'lax',
       maxAge: 15 * 60 * 1000,
     });
     res.cookie('ut_refresh_token', refreshToken, {
-      httpOnly: true,
-      secure: isProd,
+      ...base,
       sameSite: 'strict',
       maxAge: refreshDays * 24 * 60 * 60 * 1000,
     });

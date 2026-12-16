@@ -25,6 +25,18 @@ function generateStrongPassword(): string {
 }
 
 async function main() {
+  const ifMissingOnly = process.argv.includes('--if-missing');
+  if (ifMissingOnly) {
+    const existingSuperAdmin = await prisma.user.findFirst({
+      where: { role: UserRole.SUPER_ADMIN },
+      select: { id: true, email: true },
+    });
+    if (existingSuperAdmin) {
+      console.log(`SUPERADMIN_ALREADY_EXISTS (${existingSuperAdmin.email})`);
+      return;
+    }
+  }
+
   const email = (
     process.env.SUPERADMIN_EMAIL || 'chakirunisphereai@gmail.com'
   )
@@ -79,7 +91,9 @@ async function main() {
 
   console.log('SUPERADMIN_READY');
   console.log(`EMAIL=${user.email}`);
-  console.log(`PASSWORD=${password}`);
+  if (!ifMissingOnly) {
+    console.log(`PASSWORD=${password}`);
+  }
   console.log(`ROLE=${user.role}`);
 }
 

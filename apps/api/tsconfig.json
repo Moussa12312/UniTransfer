@@ -16,6 +16,6 @@
     "strict": true,
     "strictPropertyInitialization": false
   },
-  "include": ["src/**/*", "prisma/seed.ts"],
+  "include": ["src/**/*", "prisma/seed.ts", "prisma/create-superadmin.ts"],
   "exclude": ["node_modules", "dist"]
 }

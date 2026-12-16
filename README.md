@@ -75,3 +75,22 @@ npm run build
 - **Sauvegardes** : activer les sauvegardes quotidiennes PITR sur Supabase (rétention >= 30 jours) et tester périodiquement une restauration sur une branche dédiée.
 - **Rétention** : les journaux financiers (`AuditLog`, `CashMovement`, `TransferEvent`, `Payout`, `TransferFinancialSnapshot`) sont immuables et conservés conformément aux obligations réglementaires (5 à 10 ans). Les clés d'idempotence et sessions expirées sont purgées automatiquement par le planificateur (`ExpiryService`).
 - **Swagger OpenAPI** : disponible sur `/api/docs` en développement (`ENABLE_SWAGGER=true` requis pour l'exposer en production).
+
+## Déploiement Production sur `hp_server` (Docker isolé, port `127.0.0.1:3400`)
+
+Pour éviter tout conflit de port avec `Lycee_AI` (`3000` / `4000` / `5432`), `ShopControl` (`3200`), `Noura TV` (`3300`) et `UniSphere AI` (`80` / `443`), `docker-compose.hp.yml` encapsule PostgreSQL et l'application dans un réseau isolé et expose uniquement `127.0.0.1:3400` sur l'hôte (prêt pour le tunnel Cloudflare `hp_server`).
+
+```bash
+# 1. Cloner dans /opt/unitransfer
+git clone https://github.com/Moussa12312/UniTransfer.git /opt/unitransfer
+cd /opt/unitransfer
+
+# 2. Générer les secrets de production (.env.production, chmod 600)
+bash scripts/generate-secrets.sh transfer.unisphere-ai.com votre@email.com
+
+# 3. Construire et démarrer (migrations Prisma + Super Admin auto au 1er lancement)
+bash deploy-hp.sh
+
+# 4. Mises à jour ultérieures
+bash update-hp.sh
+```
