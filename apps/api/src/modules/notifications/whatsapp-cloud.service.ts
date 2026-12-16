@@ -5,16 +5,18 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 export interface WhatsAppMessageInput {
   recipientPhone: string;
   templateCode: string;
-  /** Nom du template Meta approuve (utilise si WHATSAPP_USE_TEMPLATES=true) */
+  /** Nom du template Meta approuve (utilise si Meta + WHATSAPP_USE_TEMPLATES=true) */
   metaTemplateName?: string;
   /** Parametres ordonnes du corps du template Meta */
   templateParams?: string[];
-  /** Message texte complet (utilise en mode texte ou resume dans les logs) */
+  /** Message texte complet (utilise par Green-API, Meta mode texte, et resume logs) */
   textBody: string;
 }
 
+export type ActiveWhatsAppProvider = 'meta' | 'greenapi' | 'none';
+
 /**
- * Normalise un numero de telephone en chiffres E.164 purs attendus par Meta WhatsApp Cloud API.
+ * Normalise un numero de telephone en chiffres E.164 purs attendus par Meta et Green-API.
  * Exemple : "+223 70 00 00 01" -> "22370000001", "0033 6 10 00 00 03" -> "33610000003".
  */
 export function normalizeWhatsAppPhone(raw: string): string | null {
@@ -44,20 +46,49 @@ export class WhatsAppCloudService {
   constructor(private readonly prisma: PrismaService) {}
 
   getConfig() {
+    const preferred = (process.env.WHATSAPP_PROVIDER || 'auto').trim().toLowerCase();
+
+    // Meta WhatsApp Cloud API
     const phoneNumberId = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
     const accessToken = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
     const apiVersion = (process.env.WHATSAPP_API_VERSION || 'v21.0').trim();
     const useTemplates =
       String(process.env.WHATSAPP_USE_TEMPLATES || 'false').toLowerCase() === 'true';
     const templateLang = (process.env.WHATSAPP_TEMPLATE_LANG || 'fr').trim();
+    const metaReady = Boolean(phoneNumberId && accessToken);
+
+    // Green-API (WhatsApp par QR Code sans SMS Meta)
+    const greenApiUrl = (
+      process.env.GREENAPI_API_URL || 'https://api.green-api.com'
+    )
+      .trim()
+      .replace(/\/+$/, '');
+    const greenIdInstance = (process.env.GREENAPI_ID_INSTANCE || '').trim();
+    const greenApiToken = (process.env.GREENAPI_API_TOKEN || '').trim();
+    const greenReady = Boolean(greenIdInstance && greenApiToken);
+
+    let activeProvider: ActiveWhatsAppProvider = 'none';
+    if (preferred === 'greenapi') {
+      activeProvider = greenReady ? 'greenapi' : 'none';
+    } else if (preferred === 'meta') {
+      activeProvider = metaReady ? 'meta' : 'none';
+    } else {
+      // Mode auto : priorite a Meta s'il est configure, sinon Green-API
+      if (metaReady) activeProvider = 'meta';
+      else if (greenReady) activeProvider = 'greenapi';
+    }
 
     return {
-      configured: Boolean(phoneNumberId && accessToken),
+      configured: activeProvider !== 'none',
+      provider: activeProvider,
       phoneNumberId,
       accessToken,
       apiVersion,
       useTemplates,
       templateLang,
+      greenApiUrl,
+      greenIdInstance,
+      greenApiToken,
     };
   }
 
@@ -85,8 +116,9 @@ export class WhatsAppCloudService {
 
     return {
       configured: cfg.configured,
-      mode: cfg.useTemplates ? 'template' : 'text',
-      apiVersion: cfg.apiVersion,
+      provider: cfg.provider,
+      mode: cfg.provider === 'meta' && cfg.useTemplates ? 'template' : 'text',
+      apiVersion: cfg.provider === 'greenapi' ? 'Green-API' : cfg.apiVersion,
       templateLang: cfg.templateLang,
       counts: {
         sent: sentCount,
@@ -98,8 +130,7 @@ export class WhatsAppCloudService {
   }
 
   /**
-   * Envoie un message WhatsApp via Meta Cloud API (post-commit, jamais bloquant pour le metier).
-   * Enregistre systematiquement le resultat reel (SENT / FAILED / SKIPPED) dans NotificationDeliveryLog.
+   * Envoie un message WhatsApp via Meta Cloud API ou Green-API (post-commit, jamais bloquant).
    */
   async sendMessage(input: WhatsAppMessageInput): Promise<{
     status: DeliveryStatus;
@@ -108,7 +139,8 @@ export class WhatsAppCloudService {
   }> {
     const normalizedPhone = normalizeWhatsAppPhone(input.recipientPhone);
     if (!normalizedPhone) {
-      const error = 'Numéro de téléphone destinataire invalide (format international requis, ex: +223...)';
+      const error =
+        'Numéro de téléphone destinataire invalide (format international requis, ex: +223...)';
       await this.prisma.notificationDeliveryLog.create({
         data: {
           channel: NotificationChannel.WHATSAPP,
@@ -128,7 +160,7 @@ export class WhatsAppCloudService {
 
     if (!cfg.configured) {
       const error =
-        'Meta WhatsApp Cloud API non configurée (ajoutez WHATSAPP_PHONE_NUMBER_ID et WHATSAPP_ACCESS_TOKEN dans .env)';
+        'WhatsApp non configuré (renseignez GREENAPI_ID_INSTANCE + GREENAPI_API_TOKEN ou WHATSAPP_PHONE_NUMBER_ID + WHATSAPP_ACCESS_TOKEN dans .env)';
       await this.prisma.notificationDeliveryLog.create({
         data: {
           channel: NotificationChannel.WHATSAPP,
@@ -154,45 +186,90 @@ export class WhatsAppCloudService {
       },
     });
 
-    const endpoint = `https://graph.facebook.com/${cfg.apiVersion}/${cfg.phoneNumberId}/messages`;
-
-    const payload =
-      cfg.useTemplates && input.metaTemplateName
-        ? {
-            messaging_product: 'whatsapp',
-            recipient_type: 'individual',
-            to: normalizedPhone,
-            type: 'template',
-            template: {
-              name: input.metaTemplateName,
-              language: { code: cfg.templateLang },
-              ...(input.templateParams && input.templateParams.length > 0
-                ? {
-                    components: [
-                      {
-                        type: 'body',
-                        parameters: input.templateParams.map((text) => ({
-                          type: 'text',
-                          text,
-                        })),
-                      },
-                    ],
-                  }
-                : {}),
-            },
-          }
-        : {
-            messaging_product: 'whatsapp',
-            recipient_type: 'individual',
-            to: normalizedPhone,
-            type: 'text',
-            text: {
-              preview_url: false,
-              body: input.textBody,
-            },
-          };
-
     try {
+      if (cfg.provider === 'greenapi') {
+        const endpoint = `${cfg.greenApiUrl}/waInstance${cfg.greenIdInstance}/sendMessage/${cfg.greenApiToken}`;
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chatId: `${normalizedPhone}@c.us`,
+            message: input.textBody,
+          }),
+          signal: AbortSignal.timeout(10_000),
+        });
+
+        const body = (await res.json().catch(() => ({}))) as {
+          idMessage?: string;
+          message?: string;
+          correspondentsStatus?: unknown;
+        };
+
+        if (!res.ok || !body.idMessage) {
+          const errMsg =
+            body?.message || `Erreur Green-API (HTTP ${res.status})`;
+          this.logger.warn(
+            `Green-API FAILED (${input.templateCode} -> ${maskedRecipient}): ${errMsg}`,
+          );
+          await this.prisma.notificationDeliveryLog.update({
+            where: { id: logEntry.id },
+            data: { status: DeliveryStatus.FAILED, errorMessage: errMsg },
+          });
+          return { status: DeliveryStatus.FAILED, error: errMsg };
+        }
+
+        this.logger.log(
+          `Green-API SENT (${input.templateCode} -> ${maskedRecipient}) id=${body.idMessage}`,
+        );
+        await this.prisma.notificationDeliveryLog.update({
+          where: { id: logEntry.id },
+          data: {
+            status: DeliveryStatus.SENT,
+            providerRef: body.idMessage,
+            errorMessage: null,
+          },
+        });
+        return { status: DeliveryStatus.SENT, providerRef: body.idMessage };
+      }
+
+      // Provider Meta WhatsApp Cloud API
+      const endpoint = `https://graph.facebook.com/${cfg.apiVersion}/${cfg.phoneNumberId}/messages`;
+      const payload =
+        cfg.useTemplates && input.metaTemplateName
+          ? {
+              messaging_product: 'whatsapp',
+              recipient_type: 'individual',
+              to: normalizedPhone,
+              type: 'template',
+              template: {
+                name: input.metaTemplateName,
+                language: { code: cfg.templateLang },
+                ...(input.templateParams && input.templateParams.length > 0
+                  ? {
+                      components: [
+                        {
+                          type: 'body',
+                          parameters: input.templateParams.map((text) => ({
+                            type: 'text',
+                            text,
+                          })),
+                        },
+                      ],
+                    }
+                  : {}),
+              },
+            }
+          : {
+              messaging_product: 'whatsapp',
+              recipient_type: 'individual',
+              to: normalizedPhone,
+              type: 'text',
+              text: {
+                preview_url: false,
+                body: input.textBody,
+              },
+            };
+
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: {
@@ -247,9 +324,6 @@ export class WhatsAppCloudService {
     }
   }
 
-  /**
-   * Dispatch post-commit asynchrone pour la creation d'un transfert (Expediteur + Beneficiaire).
-   */
   dispatchTransferCreated(params: {
     reference: string;
     corridorName: string;
@@ -314,9 +388,6 @@ export class WhatsAppCloudService {
     }, 50);
   }
 
-  /**
-   * Dispatch post-commit asynchrone pour la confirmation de paiement (Beneficiaire + Expediteur).
-   */
   dispatchTransferPaid(params: {
     reference: string;
     payoutReference: string;
@@ -386,7 +457,7 @@ export class WhatsAppCloudService {
       templateCode: 'WHATSAPP_TEST',
       metaTemplateName: 'hello_world',
       textBody:
-        'UniTransfer — Test WhatsApp Cloud API réussi. Vos notifications automatiques aux expéditeurs et bénéficiaires sont actives.',
+        'UniTransfer — Test WhatsApp réussi ! Vos notifications automatiques aux expéditeurs et bénéficiaires sont actives.',
     });
   }
 }

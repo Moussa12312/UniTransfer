@@ -227,6 +227,7 @@ export default function SuperAdminPage() {
     queryFn: () =>
       apiFetch<{
         configured: boolean;
+        provider: 'meta' | 'greenapi' | 'none';
         mode: 'template' | 'text';
         apiVersion: string;
         counts: { sent: number; failed: number; skipped: number };
@@ -914,7 +915,7 @@ export default function SuperAdminPage() {
             <div className="flex items-center justify-between flex-wrap gap-2">
               <div className="flex items-center gap-2 font-bold text-[#0a2558]">
                 <MessageCircle className="h-5 w-5 text-emerald-600" />
-                Configuration Meta WhatsApp Cloud API
+                WhatsApp Automatique (Green-API / Meta Cloud API)
               </div>
               <span
                 className={`px-3 py-1 rounded-full text-xs font-bold ${
@@ -922,8 +923,8 @@ export default function SuperAdminPage() {
                 }`}
               >
                 {waStatus?.configured
-                  ? `Actif (${waStatus.apiVersion} • mode ${waStatus.mode})`
-                  : 'En attente des clés Meta (.env)'}
+                  ? `Actif — ${waStatus.provider === 'greenapi' ? 'Green-API' : `Meta ${waStatus.apiVersion}`} (${waStatus.mode})`
+                  : 'En attente des clés Green-API ou Meta (.env)'}
               </span>
             </div>
 

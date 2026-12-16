@@ -21,9 +21,11 @@ describe('WhatsAppCloudService — Meta WhatsApp Cloud API', () => {
     expect(normalizeWhatsAppPhone('12345')).toBeNull();
   });
 
-  it('journalise SKIPPED sans bloquer lorsque les variables Meta ne sont pas renseignées', async () => {
+  it('journalise SKIPPED sans bloquer lorsque ni Meta ni Green-API ne sont renseignés', async () => {
     delete process.env.WHATSAPP_PHONE_NUMBER_ID;
     delete process.env.WHATSAPP_ACCESS_TOKEN;
+    delete process.env.GREENAPI_ID_INSTANCE;
+    delete process.env.GREENAPI_API_TOKEN;
 
     const createLog = vi.fn().mockResolvedValue({ id: 'log-1' });
     const service = new WhatsAppCloudService({
@@ -45,6 +47,46 @@ describe('WhatsAppCloudService — Meta WhatsApp Cloud API', () => {
         }),
       }),
     );
+  });
+
+  it('envoie via Green-API (chatId @c.us) et enregistre idMessage en SENT', async () => {
+    delete process.env.WHATSAPP_PHONE_NUMBER_ID;
+    delete process.env.WHATSAPP_ACCESS_TOKEN;
+    process.env.WHATSAPP_PROVIDER = 'greenapi';
+    process.env.GREENAPI_API_URL = 'https://7103.api.greenapi.com';
+    process.env.GREENAPI_ID_INSTANCE = '7103999999';
+    process.env.GREENAPI_API_TOKEN = 'secret_green_token';
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ idMessage: 'BAE5F12345GREEN' }),
+    } as Response);
+
+    const createLog = vi.fn().mockResolvedValue({ id: 'log-g1' });
+    const updateLog = vi.fn().mockResolvedValue({ id: 'log-g1' });
+    const service = new WhatsAppCloudService({
+      notificationDeliveryLog: { create: createLog, update: updateLog },
+    } as never);
+
+    const res = await service.sendMessage({
+      recipientPhone: '+223 73 34 34 93',
+      templateCode: 'TRANSFER_CREATED_SENDER',
+      textBody: 'Test Green-API',
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://7103.api.greenapi.com/waInstance7103999999/sendMessage/secret_green_token',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          chatId: '22373343493@c.us',
+          message: 'Test Green-API',
+        }),
+      }),
+    );
+    expect(res.status).toBe(DeliveryStatus.SENT);
+    expect(res.providerRef).toBe('BAE5F12345GREEN');
   });
 
   it('appelle Meta Graph API avec Bearer token et enregistre wamid en SENT', async () => {
